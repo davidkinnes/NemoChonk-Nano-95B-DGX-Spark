@@ -1,6 +1,10 @@
 <h1 align="center">Mistral 5 Nano (NemoChonk 95B-A7B) on one DGX Spark</h1>
 
 <p align="center">
+  <img src="assets/banner.jpg" alt="Mistral 5 Nano (NemoChonk 95B-A7B) on 1x NVIDIA DGX Spark" width="100%" />
+</p>
+
+<p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/CUDA-13.0_%7C_DGX_Spark_(sm__121)-76B900.svg" alt="CUDA 13.0 DGX Spark sm_121" />
   <img src="https://img.shields.io/badge/Context-512K_Default_%7C_1M_Max_(FP8_KV)-orange.svg" alt="Context 512K Default | 1M Max" />
