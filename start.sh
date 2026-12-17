@@ -66,6 +66,7 @@ VLLM_ARGS=(
   --tool-call-parser mistral
   --enable-auto-tool-choice
   --max-model-len "$CONTEXT"
+  --max-num-seqs "$SLOTS"
   --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
 )
 
@@ -104,7 +105,7 @@ if (( DRY )); then
 fi
 
 docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-log "Starting $CONTAINER_NAME ($SERVED_NAME, context=$CONTEXT, moe=$MOE_BACKEND, mtp=$MTP_TOKENS, port=$PORT)"
+log "Starting $CONTAINER_NAME ($SERVED_NAME, context=$CONTEXT, slots=$SLOTS, moe=$MOE_BACKEND, mtp=$MTP_TOKENS, port=$PORT)"
 "${DOCKER_CMD[@]}" >/dev/null
 
 API_HOST="$HOST"; [[ "$HOST" == "0.0.0.0" || "$HOST" == "::" ]] && API_HOST="127.0.0.1"

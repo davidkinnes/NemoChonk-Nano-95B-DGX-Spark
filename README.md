@@ -7,7 +7,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/CUDA-13.0_%7C_DGX_Spark_(sm__121)-76B900.svg" alt="CUDA 13.0 DGX Spark sm_121" />
-  <img src="https://img.shields.io/badge/Context-512K_Default_%7C_1M_Max_(FP8_KV)-orange.svg" alt="Context 512K Default | 1M Max" />
+  <img src="https://img.shields.io/badge/Context-512K_x_8_Slots_(FP8_KV)-orange.svg" alt="Context 512K x 8 Slots" />
   <img src="https://img.shields.io/badge/Weights-MXFP4_MoE_%2B_MTP3-FFAF00.svg" alt="MXFP4 MoE + MTP3" />
 </p>
 
@@ -19,7 +19,8 @@ Self-contained recipe for serving **`mistralai/NemoChonk-Nano-95B-A7B-Preview`**
 
 ## Highlights
 
-- **Single DGX Spark (`TP=1`)**: `55.62 GiB` model weights + **`44.65 GiB` FP8 KV cache** (`fp8_ds_mla`) + `~4 GiB` CUDA graphs, leaving `~13 GiB` host headroom on a 123 GiB Spark with Display Reserved Memory set to `Auto`.
+- **Single DGX Spark (`TP=1`, 512K × 8 slots):** Default `CONTEXT=524288` and `SLOTS=8` (`--max-num-seqs 8`), fitting in `55.62 GiB` weights + `44.65 GiB` FP8 KV cache (`fp8_ds_mla`) + `~4 GiB` CUDA graphs, leaving `~13 GiB` host headroom on a 123 GiB Spark with Display Reserved Memory set to `Auto`.
+- **Optional Native TensorFold Backend (`davidkinnes/TensorFold`, branch `feat/mistral5`):** Zero-Python Zig + native `sm_121` CUDA engine with load-time FP8 linear quantization, native packed MXFP4 MoE, FP8 KV cache (**512K × 8 slots in ~71 GiB total RAM**), and full 44-layer CUDA Graph capture — **`27.0 tok/s` single-stream decode** (without MTP) and **~11 s cold startup**.
 - **No 20-minute CUDA compile**: Uses vLLM's official `aarch64` precompiled wheel (`VLLM_USE_PRECOMPILED=1`, pinned to commit `5443de9e975463966b139b7d0432f074b3f0cfc2`) on `nvidia/cuda:13.0.2-devel-ubuntu24.04`.
 - **Day-0 `sm_121` (GB10) support**: Applies a minimal 1-line patch ([`patches/0001-sm12x-mxfp4-routed-experts.patch`](patches/0001-sm12x-mxfp4-routed-experts.patch)) so GB10 (`family 120`) dispatches MXFP4 routed experts to **Humming (`HummingIndexedExperts`)** instead of falling through to the `SM100`-only FlashInfer CuTe-DSL kernel, while dense linears run on `FlashInferCutlassMxfp8LinearKernel` (`sm120`).
 - **Built-in 3-token MTP + CUDA Graphs**: Captures 51/51 piecewise CUDA graphs, with native Mistral reasoning (`reasoning_effort`: `low` / `high` / `max`) and tool calling (`/v1/chat/completions` and `/v1/responses`).
