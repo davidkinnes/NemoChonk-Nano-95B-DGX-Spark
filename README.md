@@ -11,7 +11,10 @@
   <img src="https://img.shields.io/badge/Weights-MXFP4_MoE_%2B_MTP3-FFAF00.svg" alt="MXFP4 MoE + MTP3" />
 </p>
 
-Self-contained recipe for serving **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (Mistral 5 Nano Preview: 95.2B total / 6.7B active MoE, native MXFP4, 3-token MTP, 512K default context / 1M max) on a **single NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory)** via Mistral's vLLM fork.
+Self-contained recipe for serving **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (Mistral 5 Nano Preview: 95.2B total / 6.7B active MoE, native MXFP4, 3-token MTP, 512K × 8 slots default / 1M max) on a **single NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory)** with your choice of two backends:
+
+1. **`BACKEND=tensorfold` (default, fastest on GB10):** Native Zig + `sm_121` CUDA engine ([`davidkinnes/TensorFold`](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5)) with load-time FP8 linear quantization, fused register-resident GDP chain, fused LM-head argmax, adaptive **MTP-3 + batched `M=B` CUDA Graphs**, FP8 KV cache (**512K × 8 slots in ~76 GiB total RAM**), **~20 s cold start**, and SparkDash-compatible `/health` + `/metrics`.
+2. **`BACKEND=vllm`:** Mistral's official vLLM fork with our 1-line `sm_121` Humming MXFP4 patch (Docker, tool calling, `/v1/responses`).
 
 > Inspired by [Mia's AI Lab](https://mia-ai.net/) DGX Spark recipes.
 
@@ -29,25 +32,31 @@ Self-contained recipe for serving **`mistralai/NemoChonk-Nano-95B-A7B-Preview`**
 
 ## Measured Performance
 
-Measured on **1× NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver `580.178.04`, CUDA `13.0`, `123 GiB` usable RAM)** using [`scripts/bench.py`](scripts/bench.py) — `524,288` context, `MTP=3`, `--moe-backend humming`, `--language-model-only`, `reasoning_effort="low"`, `temperature=1.0`, `top_p=1.0`, `min_p=0.005`, 256 completion tokens per stream:
+Measured on **1× NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver `580.178.04`, CUDA `13.0`, `123 GiB` usable RAM)** — `524,288` context × `8` slots, 256 completion tokens per stream (streaming SSE):
 
-### Decode Throughput — Code
+### Decode Throughput — Code (`tensorfold` vs. `vllm`)
 
-| Concurrency | Aggregate | Per Stream | Avg TTFT |
-|---:|---:|---:|---:|
-| **×1** | **19.0 tok/s** | 19.0 tok/s | 1,020 ms |
-| **×2** | **32.6 tok/s** | 18.2 tok/s | 794 ms |
-| **×4** | **57.1 tok/s** | 15.5 tok/s | 1,536 ms |
+| Concurrency | TensorFold (Adaptive MTP-3 + M=B) | TensorFold Avg TTFT | vLLM (MTP-3 + Humming) | vLLM Avg TTFT | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| **×1** | **30.7 tok/s** (`29.7` agg) | **328 ms** | 19.0 tok/s | 1,020 ms | **+62% faster, 3.1× lower TTFT** |
+| **×2** | **45.8 tok/s** (`24.0`/stream) | **553 ms** | 32.6 tok/s | 794 ms | **+40% faster** |
+| **×4** | **72.0 tok/s** (`19.4`/stream) | **1,071 ms** | 57.1 tok/s | 1,536 ms | **+26% faster** |
 
-### Decode Throughput — Prose
+### Decode Throughput — Prose (`tensorfold` vs. `vllm`)
 
-| Concurrency | Aggregate | Per Stream | Avg TTFT |
-|---:|---:|---:|---:|
-| **×1** | **16.8 tok/s** | 16.8 tok/s | 592 ms |
-| **×2** | **29.7 tok/s** | 15.6 tok/s | 801 ms |
-| **×4** | **52.9 tok/s** | 13.7 tok/s | 1,199 ms |
+| Concurrency | TensorFold (Adaptive MTP-3 + M=B) | TensorFold Avg TTFT | vLLM (MTP-3 + Humming) | vLLM Avg TTFT | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| **×1** | **26.6 tok/s** (`25.9` agg) | **297 ms** | 16.8 tok/s | 592 ms | **+58% faster, 2.0× lower TTFT** |
+| **×2** | **46.6 tok/s** (`24.2`/stream) | **451 ms** | 29.7 tok/s | 801 ms | **+57% faster, 1.8× lower TTFT** |
+| **×4** | **73.0 tok/s** (`19.4`/stream) | **872 ms** | 52.9 tok/s | 1,199 ms | **+38% faster, 1.4× lower TTFT** |
 
-*(Measured on Mistral's reference vLLM implementation with Humming MXFP4 experts and Triton sparse-MQA. Throughput scales ~3× at 4 concurrent streams.)*
+### Startup & Footprint (`524,288` Context × `8` Slots)
+
+| Metric | TensorFold (`BACKEND=tensorfold`) | vLLM (`BACKEND=vllm`) |
+|---|---:|---:|
+| **Cold startup** | **~20 s** | ~3 min (first boot ~5–6 min) |
+| **System RAM used** | **76 GiB** (`46 GiB` free) | 108 GiB (`13 GiB` free) |
+| **SparkDash telemetry** | `/v1/models` (`owned_by: tensorfold`), `/health`, `/metrics` | `/v1/models`, `/metrics` |
 
 ---
 

@@ -15,7 +15,15 @@ MODE=start
 case "${1:-}" in
   restart) MODE=restart; shift ;;
   status)
-    docker ps -a --filter "name=^/${CONTAINER_NAME}$" --format "table {{.Names}}\t{{.Status}}"
+    if [[ "$BACKEND" == "tensorfold" ]]; then
+      if [[ -f "$TENSORFOLD_PID_FILE" ]] && kill -0 "$(cat "$TENSORFOLD_PID_FILE")" 2>/dev/null; then
+        echo "ml5_server running (pid $(cat "$TENSORFOLD_PID_FILE"))"
+      else
+        echo "ml5_server not running"
+      fi
+    else
+      docker ps -a --filter "name=^/${CONTAINER_NAME}$" --format "table {{.Names}}\t{{.Status}}"
+    fi
     curl -sf -m 5 "http://127.0.0.1:${PORT}/v1/models" && echo "" || echo "not responding on :${PORT}"
     exit 0
     ;;
@@ -24,16 +32,28 @@ esac
 USER_ARGS=("$@")
 DRY="${DRY_RUN:-0}"
 
-running() { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == "true" ]]; }
+running() {
+  if [[ "$BACKEND" == "tensorfold" ]]; then
+    [[ -f "$TENSORFOLD_PID_FILE" ]] && kill -0 "$(cat "$TENSORFOLD_PID_FILE")" 2>/dev/null
+  else
+    [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == "true" ]]
+  fi
+}
 
 if (( ! DRY )) && [[ "$MODE" == "start" ]] && running; then
-  log "$CONTAINER_NAME is already running on :$PORT. Use './start.sh restart' or './stop.sh'."
+  log "$BACKEND backend is already running on :$PORT. Use './start.sh restart' or './stop.sh'."
   exit 0
 fi
 
 if (( ! DRY )); then
-  if ! docker image inspect "$IMAGE" >/dev/null 2>&1 || [[ ! -f "$MODEL_DIR/params.json" ]]; then
-    ./scripts/prepare.sh
+  if [[ "$BACKEND" == "tensorfold" ]]; then
+    if [[ ! -x "$TENSORFOLD_BIN_DIR/ml5_server" || ! -f "$TENSORFOLD_BIN_DIR/mistral5_ops.cubin" || ! -f "$MODEL_DIR/params.json" ]]; then
+      ./scripts/prepare-tensorfold.sh
+    fi
+  else
+    if ! docker image inspect "$IMAGE" >/dev/null 2>&1 || [[ ! -f "$MODEL_DIR/params.json" ]]; then
+      ./scripts/prepare.sh
+    fi
   fi
 fi
 
@@ -53,60 +73,73 @@ if (( ! DRY )) && [[ "$DROP_CACHES" == "1" ]]; then
   fi
 fi
 
-VLLM_ARGS=(
-  serve /models
-  --served-model-name "$SERVED_NAME"
-  --host "$HOST"
-  --port "$PORT"
-  --tokenizer-mode mistral
-  --config-format mistral
-  --load-format mistral
-  --moe-backend "$MOE_BACKEND"
-  --reasoning-parser mistral
-  --tool-call-parser mistral
-  --enable-auto-tool-choice
-  --max-model-len "$CONTEXT"
-  --max-num-seqs "$SLOTS"
-  --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
-)
+if [[ "$BACKEND" == "tensorfold" ]]; then
+  TF_CMD=("$TENSORFOLD_BIN_DIR/ml5_server" "$MODEL_DIR" "$TENSORFOLD_BIN_DIR/mistral5_ops.cubin" "$PORT" "$CONTEXT" "$SLOTS")
+  if (( DRY )); then
+    printf '%q ' "${TF_CMD[@]}"
+    echo ""
+    exit 0
+  fi
+  mkdir -p "$STATE_DIR"
+  log "Starting TensorFold Mistral 5 ($SERVED_NAME, context=$CONTEXT, slots=$SLOTS, port=$PORT)"
+  nohup "${TF_CMD[@]}" >"$TENSORFOLD_LOG_FILE" 2>&1 &
+  echo $! > "$TENSORFOLD_PID_FILE"
+else
+  VLLM_ARGS=(
+    serve /models
+    --served-model-name "$SERVED_NAME"
+    --host "$HOST"
+    --port "$PORT"
+    --tokenizer-mode mistral
+    --config-format mistral
+    --load-format mistral
+    --moe-backend "$MOE_BACKEND"
+    --reasoning-parser mistral
+    --tool-call-parser mistral
+    --enable-auto-tool-choice
+    --max-model-len "$CONTEXT"
+    --max-num-seqs "$SLOTS"
+    --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
+  )
 
-if [[ "$LANGUAGE_MODEL_ONLY" == "1" ]]; then
-  VLLM_ARGS+=(--language-model-only)
+  if [[ "$LANGUAGE_MODEL_ONLY" == "1" ]]; then
+    VLLM_ARGS+=(--language-model-only)
+  fi
+
+  if [[ "${MTP_TOKENS:-0}" =~ ^[1-9][0-9]*$ ]]; then
+    VLLM_ARGS+=(--speculative-config "{\"method\": \"mtp\", \"num_speculative_tokens\": ${MTP_TOKENS}}")
+  fi
+
+  if [[ -n "$API_KEY" ]]; then
+    VLLM_ARGS+=(--api-key "$API_KEY")
+  fi
+
+  DOCKER_CMD=(
+    docker run -d
+    --name "$CONTAINER_NAME"
+    --restart unless-stopped
+    --gpus all
+    --ipc=host
+    --network host
+    --shm-size 32g
+    --ulimit memlock=-1
+    -v "$MODEL_DIR:/models:ro"
+    -v "$CACHE_DIR:/root/.cache"
+    "$IMAGE"
+    "${VLLM_ARGS[@]}"
+    "${USER_ARGS[@]}"
+  )
+
+  if (( DRY )); then
+    printf '%q ' "${DOCKER_CMD[@]}"
+    echo ""
+    exit 0
+  fi
+
+  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  log "Starting $CONTAINER_NAME ($SERVED_NAME, context=$CONTEXT, slots=$SLOTS, moe=$MOE_BACKEND, mtp=$MTP_TOKENS, port=$PORT)"
+  "${DOCKER_CMD[@]}" >/dev/null
 fi
-
-if [[ "${MTP_TOKENS:-0}" =~ ^[1-9][0-9]*$ ]]; then
-  VLLM_ARGS+=(--speculative-config "{\"method\": \"mtp\", \"num_speculative_tokens\": ${MTP_TOKENS}}")
-fi
-
-if [[ -n "$API_KEY" ]]; then
-  VLLM_ARGS+=(--api-key "$API_KEY")
-fi
-
-DOCKER_CMD=(
-  docker run -d
-  --name "$CONTAINER_NAME"
-  --restart unless-stopped
-  --gpus all
-  --ipc=host
-  --network host
-  --shm-size 32g
-  --ulimit memlock=-1
-  -v "$MODEL_DIR:/models:ro"
-  -v "$CACHE_DIR:/root/.cache"
-  "$IMAGE"
-  "${VLLM_ARGS[@]}"
-  "${USER_ARGS[@]}"
-)
-
-if (( DRY )); then
-  printf '%q ' "${DOCKER_CMD[@]}"
-  echo ""
-  exit 0
-fi
-
-docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-log "Starting $CONTAINER_NAME ($SERVED_NAME, context=$CONTEXT, slots=$SLOTS, moe=$MOE_BACKEND, mtp=$MTP_TOKENS, port=$PORT)"
-"${DOCKER_CMD[@]}" >/dev/null
 
 API_HOST="$HOST"; [[ "$HOST" == "0.0.0.0" || "$HOST" == "::" ]] && API_HOST="127.0.0.1"
 URL="http://${API_HOST}:${PORT}"
