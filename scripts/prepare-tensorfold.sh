@@ -39,7 +39,12 @@ if [[ "${TENSORFOLD_GB10_PATCH:-1}" == 1 ]]; then
     'zig/kernels/cuda/mistral5*' | tar -x -C "$stage"
   log "Applying GB10 optimizations to TensorFold $(git -C "$TF_DIR" rev-parse --short HEAD)"
   (cd "$stage" && git apply -) < patches/0002-tensorfold-gb10.patch
+  (cd "$stage" && git apply -) < patches/0003-tensorfold-prefill.patch
   TF_DIR="$stage"
+  if [[ "${TENSORFOLD_CHECK_DSA:-0}" == 1 ]]; then
+    "$NVCC" -arch=sm_121 -O3 -I"$TF_DIR/zig/kernels/cuda" scripts/check_tensorfold_index.cu -o "$stage/check-index"
+    "$stage/check-index"
+  fi
   if [[ "${TENSORFOLD_CHECK_FP4:-0}" == 1 ]]; then
     "$NVCC" -arch=sm_121 -O3 -I"$TF_DIR/zig/kernels/cuda" scripts/check_tensorfold_fp4.cu -o "$stage/check-fp4"
     "$stage/check-fp4"

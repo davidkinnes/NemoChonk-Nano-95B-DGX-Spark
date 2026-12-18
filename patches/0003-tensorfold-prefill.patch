@@ -1,0 +1,1403 @@
+diff --git a/zig/kernels/cuda/mistral5_index.cuh b/zig/kernels/cuda/mistral5_index.cuh
+new file mode 100644
+--- /dev/null
++++ b/zig/kernels/cuda/mistral5_index.cuh
+@@ -0,0 +1,148 @@
++// Experimental learned selection for the Nano target model (4 heads of width 128).
++// Keep the slot cache in BF16 after FP8 rounding. This trades memory for a simple
++// deterministic reference implementation. The speculative drafter is independent.
++#pragma once
++namespace {
++__device__ float index_sum(float x, float* tmp) {
++  const int i = threadIdx.x;
++  x = warp_reduce_sum(x);
++  if (!(i & 31)) tmp[i >> 5] = x;
++  __syncthreads();
++  if (i < 32) {
++    x = warp_reduce_sum(i < 8 ? tmp[i] : 0.f);
++    if (!i) tmp[0] = x;
++  }
++  __syncthreads();
++  x = tmp[0];
++  __syncthreads();
++  return x;
++}
++}
++
++extern "C" {
++// LayerNorm with affine bias, distinct from the target attention RMSNorm.
++__global__ void tf_ml5_index_norm(const __nv_bfloat16* in, const __nv_bfloat16* weight,
++    const __nv_bfloat16* bias, __nv_bfloat16* out, int width, float eps) {
++  __shared__ float tmp[8];
++  const int t = threadIdx.x;
++  in += blockIdx.x * width;
++  out += blockIdx.x * width;
++  float sum = 0.f;
++  for (int i = t; i < width; i += 256) sum += float(in[i]);
++  float mean = index_sum(sum, tmp) / width;
++  sum = 0.f;
++  for (int i = t; i < width; i += 256) {
++    float d = float(in[i]) - mean;
++    sum = fmaf(d, d, sum);
++  }
++  float inv = rsqrtf(index_sum(sum, tmp) / width + eps);
++  for (int i = t; i < width; i += 256)
++    out[i] = __float2bfloat16((float(in[i]) - mean) * inv * float(weight[i]) + float(bias[i]));
++}
++
++// Four Q heads and one K per token. Round the per-head scale up to a power of two.
++__global__ void tf_ml5_index_cache(__nv_bfloat16* query, const __nv_bfloat16* key,
++    __nv_bfloat16* cache, const int* slots, const int* positions, int max_seq) {
++  int b = blockIdx.x, h = threadIdx.x >> 5, lane = threadIdx.x & 31;
++  const auto* src = h == 4 ? key + b * 128 : query + (b * 4 + h) * 128;
++  auto* dst = h == 4 ? cache + ((int64_t)slots[b] * max_seq + positions[b]) * 128
++                     : query + (b * 4 + h) * 128;
++  float amax = 1e-10f, x[4];
++#pragma unroll
++  for (int j = 0; j < 4; ++j) {
++    x[j] = float(src[j * 32 + lane]);
++    amax = fmaxf(amax, fabsf(x[j]));
++  }
++  for (int step = 16; step; step >>= 1)
++    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, step));
++  float sc = __uint_as_float((__float_as_uint(amax / 448.f) + 0x7fffff) & 0x7f800000);
++#pragma unroll
++  for (int j = 0; j < 4; ++j)
++    dst[j * 32 + lane] = __float2bfloat16(float(__nv_fp8_e4m3(x[j] / sc)) * sc);
++}
++
++// Each warp scores one causal key at a time. The positive global scale
++// 1/sqrt(4 * 128) is common to all keys and does not affect the ranking.
++__global__ void tf_ml5_index_scores(const __nv_bfloat16* query, const __nv_bfloat16* cache,
++    const __nv_bfloat16* weights, const int* slots, const int* positions,
++    unsigned* scores, int max_seq, int offset) {
++  const int b = offset + blockIdx.y, lane = threadIdx.x & 31;
++  const int end = positions[b] + 1;
++  if (end <= 2048) return;
++  const auto* keys = cache + (int64_t)slots[b] * max_seq * 128;
++  for (int p = blockIdx.x * 8 + (threadIdx.x >> 5); p < end; p += gridDim.x * 8) {
++    float score = 0.f;
++#pragma unroll
++    for (int h = 0; h < 4; ++h) {
++      float dot = 0.f;
++#pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        int d = j * 32 + lane;
++        dot += float(query[(b * 4 + h) * 128 + d]) * float(keys[p * 128 + d]);
++      }
++      dot = warp_reduce_sum(dot);
++      score += fmaxf(0.f, dot) * float(weights[b * 4 + h]);
++    }
++    // Monotonically ordered unsigned keys for the radix selection below.
++    unsigned u = __float_as_uint(score);
++    if (!lane) scores[blockIdx.y * max_seq + p] = u ^ ((u >> 31) ? ~0u : 0x80000000u);
++  }
++}
++
++// Exact top-2048 via four histogram passes. Resolve ties by earliest position
++// and emit indices in sequence order, independent of block scheduling.
++__global__ void tf_ml5_index_select(const unsigned* scores, const int* positions,
++    int* indices, int max_seq, int offset) {
++  const int b = offset + blockIdx.x, t = threadIdx.x;
++  const int n = positions[b] + 1;
++  int* out = indices + b * 2048;
++  if (n <= 2048) {
++    for (int i = t; i < n; i += 256) out[i] = i;
++    return;
++  }
++  const unsigned* row = scores + blockIdx.x * max_seq;
++  __shared__ unsigned hist[256], cutoff;
++  __shared__ int need, count, ties[8], writes[8];
++  if (!t) { cutoff = 0; need = 2048; count = 0; }
++  __syncthreads();
++  unsigned mask = 0;
++  for (int shift = 24; shift >= 0; shift -= 8) {
++    hist[t] = 0;
++    __syncthreads();
++    for (int i = t; i < n; i += 256) {
++      unsigned key = row[i];
++      if ((key & mask) == cutoff) atomicAdd(&hist[(key >> shift) & 255], 1u);
++    }
++    __syncthreads();
++    if (!t) {
++      for (int j = 255; j >= 0; --j) {
++        if ((int)hist[j] >= need) { cutoff |= unsigned(j) << shift; break; }
++        need -= hist[j];
++      }
++    }
++    mask |= 255u << shift;
++    __syncthreads();
++  }
++  const int lane = t & 31, warp = t >> 5;
++  const unsigned prior = (1u << lane) - 1;
++  for (int base = 0; base < n; base += 256) {
++    int i = base + t;
++    unsigned key = i < n ? row[i] : 0;
++    unsigned eq = __ballot_sync(0xffffffff, i < n && key == cutoff);
++    if (!lane) ties[warp] = __popc(eq);
++    __syncthreads();
++    int rank = __popc(eq & prior);
++    for (int w = 0; w < warp; ++w) rank += ties[w];
++    bool keep = i < n && (key > cutoff || (key == cutoff && rank < need));
++    unsigned yes = __ballot_sync(0xffffffff, keep);
++    if (!lane) writes[warp] = __popc(yes);
++    __syncthreads();
++    int dst = count + __popc(yes & prior);
++    for (int w = 0; w < warp; ++w) dst += writes[w];
++    if (keep) out[dst] = i;
++    __syncthreads();
++    if (!t) for (int w = 0; w < 8; ++w) { need -= ties[w]; count += writes[w]; }
++    __syncthreads();
++  }
++}
++}
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -252,7 +252,20 @@
+   }
+ }
+
+-// Tensor Core MXFP4 MoE W2 + weighted atomicAdd: BM=128, BN=64, BK=32, 16 warps (4x4 = 512t, 56 regs), HMUL2 LUT!
++// Each (token, route) has a unique writer. Sum in router order, independent
++// of the order in which expert tiles reached the SMs.
++__global__ void tf_ml5_reduce_routes(const float* __restrict__ partial,
++    __nv_bfloat16* __restrict__ out, int width, int topk) {
++  const int d = blockIdx.x * blockDim.x + threadIdx.x;
++  if (d >= width) return;
++  const float* row = partial + (int64_t)blockIdx.y * topk * width + d;
++  float sum = 0.f;
++#pragma unroll 2
++  for (int i = 0; i < topk; ++i) sum += row[i * width];
++  out[blockIdx.y * width + d] = __float2bfloat16(sum);
++}
++
++// Tensor Core MXFP4 MoE W2 + weighted per-route partials: BM=128, BN=64, BK=32, 16 warps (4x4 = 512t, 56 regs), HMUL2 LUT!
+ __global__ void __launch_bounds__(512) tf_ml5_mxfp4_moe_w2_tc(
+     const __nv_bfloat16* __restrict__ inter,
+     const uint8_t* __restrict__ w2_codes,
+@@ -385,27 +398,27 @@
+   const int m0 = m_base + gid, m1 = m0 + 8, m2 = m0 + 16, m3 = m0 + 24;
+   if (m0 < nb) {
+     const float w = s_wt[m0];
+-    float* dst = out_f32 + (int64_t)s_tok[m0] * N;
+-    atomicAdd(&dst[n0], w * c00); atomicAdd(&dst[n0 + 1], w * c01);
+-    atomicAdd(&dst[n1], w * c04); atomicAdd(&dst[n1 + 1], w * c05);
++    float* dst = out_f32 + ((int64_t)s_tok[m0] * topk + s_slot[m0]) * N;
++    *reinterpret_cast<float2*>(dst + n0) = make_float2(w * c00, w * c01);
++    *reinterpret_cast<float2*>(dst + n1) = make_float2(w * c04, w * c05);
+   }
+   if (m1 < nb) {
+     const float w = s_wt[m1];
+-    float* dst = out_f32 + (int64_t)s_tok[m1] * N;
+-    atomicAdd(&dst[n0], w * c02); atomicAdd(&dst[n0 + 1], w * c03);
+-    atomicAdd(&dst[n1], w * c06); atomicAdd(&dst[n1 + 1], w * c07);
++    float* dst = out_f32 + ((int64_t)s_tok[m1] * topk + s_slot[m1]) * N;
++    *reinterpret_cast<float2*>(dst + n0) = make_float2(w * c02, w * c03);
++    *reinterpret_cast<float2*>(dst + n1) = make_float2(w * c06, w * c07);
+   }
+   if (m2 < nb) {
+     const float w = s_wt[m2];
+-    float* dst = out_f32 + (int64_t)s_tok[m2] * N;
+-    atomicAdd(&dst[n0], w * c10); atomicAdd(&dst[n0 + 1], w * c11);
+-    atomicAdd(&dst[n1], w * c14); atomicAdd(&dst[n1 + 1], w * c15);
++    float* dst = out_f32 + ((int64_t)s_tok[m2] * topk + s_slot[m2]) * N;
++    *reinterpret_cast<float2*>(dst + n0) = make_float2(w * c10, w * c11);
++    *reinterpret_cast<float2*>(dst + n1) = make_float2(w * c14, w * c15);
+   }
+   if (m3 < nb) {
+     const float w = s_wt[m3];
+-    float* dst = out_f32 + (int64_t)s_tok[m3] * N;
+-    atomicAdd(&dst[n0], w * c12); atomicAdd(&dst[n0 + 1], w * c13);
+-    atomicAdd(&dst[n1], w * c16); atomicAdd(&dst[n1 + 1], w * c17);
++    float* dst = out_f32 + ((int64_t)s_tok[m3] * topk + s_slot[m3]) * N;
++    *reinterpret_cast<float2*>(dst + n0) = make_float2(w * c12, w * c13);
++    *reinterpret_cast<float2*>(dst + n1) = make_float2(w * c16, w * c17);
+   }
+ }
+
+diff --git a/zig/kernels/cuda/mistral5_mqa_tc.cuh b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+--- a/zig/kernels/cuda/mistral5_mqa_tc.cuh
++++ b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+@@ -2,20 +2,33 @@
+ #pragma once
+
+ extern "C" {
++
++// One block per accessible row. Scratch is local to the current contiguous chunk.
++__global__ void tf_ml5_stage_kv(
++    const uint8_t* k, const float* ks, const uint8_t* v, const float* vs,
++    __nv_bfloat16* staged, const int32_t* slots, const int32_t* pos,
++    int B, int max_seq, int topk) {
++  const int start = max(0, pos[0] + 1 - topk);
++  const int t = start + blockIdx.x;
++  if (t > pos[B - 1]) return;
++  const int64_t row = (int64_t)slots[0] * max_seq + t;
++  const int d = threadIdx.x;
++  __nv_fp8_e4m3 qk, qv;
++  qk.__x = k[row * 256 + d];
++  qv.__x = v[row * 256 + d];
++  staged[blockIdx.x * 512 + d] = __float2bfloat16((float)qk * ks[row]);
++  staged[blockIdx.x * 512 + 256 + d] = __float2bfloat16((float)qv * vs[row]);
++}
+
+ // 2-query, 16-head, head_dim-256 Flash-MQA with FP8 KV -> BF16 TC MMA (grid=(B+1)/2, block=128).
+ // A warp owns one query and one half of the 256 output dims; both warps of a query compute the same
+ // 16x16 score tile over all 256 dims, so their softmax state is identical. The caller must check 16 x 256.
+-__global__ void __launch_bounds__(128) tf_ml5_sparse_mqa_fp8_tc(
++__global__ void __launch_bounds__(128) tf_ml5_sparse_mqa_staged_tc(
+     const __nv_bfloat16* __restrict__ Q,
+-    const uint8_t* __restrict__ k_pool,
+-    const float* __restrict__ ks_pool,
+-    const uint8_t* __restrict__ v_pool,
+-    const float* __restrict__ vs_pool,
++    const __nv_bfloat16* __restrict__ staged,
+     __nv_bfloat16* __restrict__ out,
+-    const int32_t* __restrict__ slot_ids,
+     const int32_t* __restrict__ positions,
+-    int B, int max_seq, int n_heads, int topk, float scale) {
++    int B, int n_heads, int topk, float scale) {
+   constexpr int BKV = 16;
+   const int b0 = blockIdx.x * 2;
+   if (b0 >= B) return;
+@@ -34,8 +47,8 @@
+
+   constexpr int HD = 256;
+   constexpr int NH = 16;
+-  __shared__ __nv_bfloat16 smQ[2 * NH][HD];
+-  __shared__ __nv_bfloat16 smK[BKV][HD];
++  __shared__ __nv_bfloat16 smQ[2 * NH][HD + 8];
++  __shared__ __nv_bfloat16 smK[BKV][HD + 8];
+   __shared__ __nv_bfloat16 smVT[HD][BKV + 2];
+
+   // Cooperatively load Q for b0 (rows 0..15) and b1 (rows 16..31) into smQ, 8 bf16 per load.
+@@ -49,12 +62,11 @@
+   }
+   __syncthreads();
+
+-  const int sl = slot_ids[b0];
++  const int first_row = max(0, positions[0] + 1 - topk);
+   const int p_first = positions[b0];
+   const int p_last = positions[b0 + nb - 1];
+   const int seq_last = p_last + 1;
+   const int start_min = (p_first + 1 <= topk) ? 0 : (p_first + 1 - topk);
+-  const int64_t sl_base = (int64_t)sl * max_seq;
+
+   const int my_pos = active ? positions[b] : -1;
+   const int my_lo = (my_pos + 1 <= topk) ? 0 : (my_pos + 1 - topk);
+@@ -72,20 +84,20 @@
+
+   for (int t0 = start_min; t0 < seq_last; t0 += BKV) {
+     const int nt = (seq_last - t0 < BKV) ? (seq_last - t0) : BKV;
+-    // Load nt x 256 FP8 K into smK[BKV][256] and FP8 V transposed into smVT[256][BKV+2].
+-    for (int idx = tid; idx < BKV * HD; idx += 128) {
+-      const int ti = idx >> 8;
+-      const int d = idx & (HD - 1);
++    // Pad Q/K row strides to distribute the eight MMA row groups across banks.
++    for (int idx = tid; idx < BKV * HD / 8; idx += 128) {
++      const int ti = idx >> 5;
++      const int d = (idx & 31) * 8;
++      uint4 k = {}, v = {};
+       if (ti < nt) {
+-        const int64_t row = sl_base + t0 + ti;
+-        __nv_fp8_e4m3 qk; qk.__x = __ldg(k_pool + row * HD + d);
+-        __nv_fp8_e4m3 qv; qv.__x = __ldg(v_pool + row * HD + d);
+-        smK[ti][d] = __float2bfloat16((float)qk * __ldg(ks_pool + row));
+-        smVT[d][ti] = __float2bfloat16((float)qv * __ldg(vs_pool + row));
+-      } else {
+-        smK[ti][d] = __float2bfloat16(0.0f);
+-        smVT[d][ti] = __float2bfloat16(0.0f);
+-      }
++        const auto* row = staged + (t0 + ti - first_row) * 512 + d;
++        k = __ldg(reinterpret_cast<const uint4*>(row));
++        v = __ldg(reinterpret_cast<const uint4*>(row + HD));
++      }
++      *reinterpret_cast<uint4*>(&smK[ti][d]) = k;
++#pragma unroll
++      for (int j = 0; j < 8; ++j)
++        smVT[d + j][ti] = reinterpret_cast<const __nv_bfloat16*>(&v)[j];
+     }
+     __syncthreads();
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -563,3 +563,5 @@
+ #include "mistral5_prefill.cuh"
+ #include "mistral5_moe_tc.cuh"
+ #include "mistral5_mqa_tc.cuh"
++
++#include "mistral5_index.cuh"
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -372,7 +372,7 @@
+     __nv_bfloat16* __restrict__ out,
+     const int32_t* __restrict__ slot_ids,
+     const int32_t* __restrict__ positions,
+-    int B, int max_seq, int n_heads, int head_dim, int topk, float scale) {
++    int B, int max_seq, int n_heads, int head_dim, int topk, float scale, const int* selected) {
+   constexpr int BKV = 16;
+   constexpr int HD_MAX = 256;
+   constexpr int PL_MAX = HD_MAX / 32;
+@@ -409,7 +409,8 @@
+     for (int idx = threadIdx.x; idx < nt * head_dim; idx += 256) {
+       const int ti = idx / head_dim;
+       const int d = idx - ti * head_dim;
+-      const int64_t row = sl_base + start_pos + t0 + ti;
++      const int pos = selected ? selected[b * topk + t0 + ti] : start_pos + t0 + ti;
++      const int64_t row = sl_base + pos;
+       __nv_fp8_e4m3 qk; qk.__x = __ldg(k_pool + row * head_dim + d);
+       __nv_fp8_e4m3 qv; qv.__x = __ldg(v_pool + row * head_dim + d);
+       smK[ti][d] = (float)qk * __ldg(ks_pool + row);
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -5,6 +5,7 @@
+ const types = @import("cuda_types.zig");
+ const mtp_mod = @import("cuda_mtp.zig");
+ const cublas_mod = @import("cuda_cublas.zig");
++const index_mod = @import("cuda_index.zig");
+ const prefix_mod = @import("cuda_prefix.zig");
+ const Allocator = std.mem.Allocator;
+ const Cuda = cuda_api.Cuda;
+@@ -73,6 +74,8 @@
+     gdp_g: CUdeviceptr = 0,
+     gdp_out: CUdeviceptr = 0,
+     gdp_norm_out: CUdeviceptr = 0,
++    index: index_mod.Runtime = .{},
++    staged_kv: CUdeviceptr = 0,
+     mqa_q: CUdeviceptr = 0,
+     mqa_k: CUdeviceptr = 0,
+     mqa_v: CUdeviceptr = 0,
+@@ -173,7 +176,10 @@
+             }
+         }
+         try mtp_mod.preallocExperts(&self);
++        self.index.active = index_mod.enabled();
++        std.debug.print("Target attention: {s}\n", .{if (self.index.active) "experimental learned DSA" else "recent-window approximation"});
+         try types.loadShards(&self, io, dir);
++        try self.index.init(&self);
+         try types.allocRuntimeBuffers(&self);
+         self.d_seq_slots = try self.trackAlloc(MAX_PREFILL_CHUNK * 4);
+         try mtp_mod.allocRuntime(&self);
+@@ -291,6 +297,10 @@
+         const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+         const ckpt_idx = std.fmt.parseInt(usize, rest[0..dot], 10) catch return null;
+         const l = self.findLayerByCkpt(ckpt_idx) orelse return null;
++        const prefix = "attention.indexer.";
++        const sub = rest[dot + 1 ..];
++        if (self.index.active and l.spec.mixer == .sparse_mqa and std.mem.startsWith(u8, sub, prefix))
++            return l.mqa.index.resolve(sub[prefix.len..], self.cfg.dim);
+         return types.resolveLayerTarget(&self.cfg, l, rest[dot + 1 ..]);
+     }
+
+@@ -320,7 +330,7 @@
+             if (l.spec.mixer) |mixer| {
+                 switch (mixer) {
+                     .gdp => try self.recordGdp(l, n_seqs, steps_per_seq, dim, write_snaps),
+-                    .sparse_mqa => try self.recordSparseMqa(l, B, dim),
++                    .sparse_mqa => try self.recordSparseMqa(l, B, dim, n_seqs == 1),
+                     else => {},
+                 }
+                 if (has_ffn) {
+@@ -495,7 +505,7 @@
+         try types.gemmFp8(self, g.wo, self.gdp_norm_out, self.mixer_out, B, dim, o_dim);
+     }
+
+-    fn recordSparseMqa(self: *Engine, l: *const LayerWeights, B: i32, dim: i32) !void {
++    fn recordSparseMqa(self: *Engine, l: *const LayerWeights, B: i32, dim: i32, contiguous: bool) !void {
+         const m = &l.mqa;
+         const mp = &self.mqa_pools[l.mqa_pool_idx];
+         const q_total: i32 = @intCast(self.cfg.n_heads * self.cfg.head_dim);
+@@ -533,11 +543,16 @@
+             var phd = hd;
+             var ptk: i32 = @intCast(self.cfg.dsa.topk);
+             var pscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
+-            if (B >= 32 and self.cfg.n_heads == 16 and self.cfg.head_dim == 256) {
+-                var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &ptk, &pscale };
++            if (self.index.active) try self.index.record(self, m.index, mp.index_cache, B, dim);
++            if (!self.index.active and contiguous and B >= 32 and self.cfg.n_heads == 16 and self.cfg.head_dim == 256) {
++                // Single-slot contiguous prefill only. Expand each KV row once per layer.
++                var staged = self.staged_kv;
++                var prep = [_]?*anyopaque{ &pkc, &pks, &pvc, &pvs, &staged, &psl, &ppos, &pB, &pms, &ptk };
++                try self.cuda.launchOn(self.stream, self.k.stage_kv, .{ @intCast(B + ptk), 1, 1 }, .{ 256, 1, 1 }, 0, &prep);
++                var args = [_]?*anyopaque{ &pq, &staged, &po, &ppos, &pB, &pnh, &ptk, &pscale };
+                 try self.cuda.launchOn(self.stream, self.k.sparse_mqa_fp8_tc, .{ @intCast(@divTrunc(B + 1, 2)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+             } else {
+-                var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale };
++                var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale, &self.index.selected };
+                 try self.cuda.launchOn(self.stream, self.k.sparse_mqa_fp8_tiled, .{ (self.cfg.n_heads + 7) / 8, @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &args);
+             }
+         }
+@@ -556,7 +571,7 @@
+         top_p: f32,
+         rng: ?*std.Random.DefaultPrng,
+     ) !u32 {
+-        return self.forwardPrefillFrom(slot, tokens, 0, .none, temperature, top_p, 0.0, rng);
++        return self.forwardPrefillFrom(slot, tokens, 0, .none, temperature, top_p, 0.0, rng, null);
+     }
+
+     pub fn forwardPrefillFrom(
+@@ -569,13 +584,15 @@
+         top_p: f32,
+         min_p: f32,
+         rng: ?*std.Random.DefaultPrng,
++        scheduler: anytype,
+     ) !u32 {
++        errdefer self.prefix.invalidateSlot(slot);
+         const dim_bytes: usize = self.cfg.dim * 2;
+         if (match_kind == .none or start_pos == 0) {
+             try self.resetSlot(slot);
+             self.prefix.invalidateSlot(slot);
+-        } else if (match_kind == .snap) {
+-            const sh = try self.prefix.restorePromptSnap(self, slot);
++        } else if (match_kind == .snap or match_kind == .boundary) {
++            const sh = try self.prefix.restorePromptSnap(self, slot, match_kind == .boundary);
+             if (start_pos == tokens.len) {
+                 try self.prefix.setLivePrompt(self.a, slot, tokens);
+                 return self.finishPrompt(slot, sh, temperature, top_p, min_p, rng);
+@@ -605,9 +622,12 @@
+             try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(h_pos[0..n]), self.stream);
+             try self.recordBatch(1, @intCast(n), false, false, false);
+
+-            // Warm MTP KV cache only for the last topk (2048) prompt positions (earlier positions are never attended).
++            // Retain the last full chunk before the prompt end. A resumed draft
++            // needs its own complete KV window, even if the original tail was long.
++            const boundary = !is_last and tokens.len - off - n <= MAX_PREFILL_CHUNK;
++            const warm_end = if (boundary) off + n else tokens.len;
+             if (self.mtp.w.loaded) {
+-                const mtp_win_start: usize = if (tokens.len > self.cfg.dsa.topk) tokens.len - self.cfg.dsa.topk else 0;
++                const mtp_win_start: usize = if (warm_end > self.cfg.dsa.topk) warm_end - self.cfg.dsa.topk else 0;
+                 if (off + n > mtp_win_start) {
+                     const local_start: usize = if (off < mtp_win_start) (mtp_win_start - off) else 0;
+                     if (local_start == 0 and off > 0) {
+@@ -634,13 +654,20 @@
+                 }
+             }
+
++            if (boundary) {
++                try self.prefix.savePromptSnap(self, slot, tokens[0 .. off + n], self.norm_buf + (n - 1) * dim_bytes, true);
++            }
+             if (is_last) {
+                 const last_h = self.norm_buf + (n - 1) * dim_bytes;
+-                try self.prefix.savePromptSnap(self, slot, tokens, last_h);
++                try self.prefix.savePromptSnap(self, slot, tokens, last_h, false);
+                 try self.prefix.setLivePrompt(self.a, slot, tokens);
+                 return self.finishPrompt(slot, last_h, temperature, top_p, min_p, rng);
+             }
+             off += n;
++            if (@TypeOf(scheduler) != @TypeOf(null) and try scheduler.betweenChunks(slot)) {
++                // Decode rewrites the shared sequence map. Restore it before GDP resumes.
++                try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(&seq_slot), self.stream);
++            }
+         }
+         return error.EmptyPromptSuffix;
+     }
+diff --git a/zig/src/families/mistral5/cuda_index.zig b/zig/src/families/mistral5/cuda_index.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/mistral5/cuda_index.zig
+@@ -0,0 +1,105 @@
++//! Opt-in learned DSA for Nano target layers. Score memory is bounded by a
++//! 64-query tile, independent of the prefill chunk size.
++const std = @import("std");
++const types = @import("cuda_types.zig");
++const Ptr = @import("cuda_api.zig").CUdeviceptr;
++const tile = 64;
++
++extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
++
++pub fn enabled() bool {
++    const value = getenv("TENSORFOLD_LEARNED_DSA") orelse return false;
++    return std.mem.eql(u8, std.mem.span(value), "1");
++}
++
++pub const Weights = struct {
++    qw: Ptr = 0,
++    qb: Ptr = 0,
++    kw: Ptr = 0,
++    kb: Ptr = 0,
++    query: Ptr = 0,
++    key: Ptr = 0,
++    mix: Ptr = 0,
++
++    pub fn resolve(self: *Weights, name: []const u8, dim: usize) ?types.Target {
++        const Entry = struct { []const u8, *Ptr, usize, usize };
++        for ([_]Entry{
++            .{ "q_input_norm.weight", &self.qw, 0, dim },
++            .{ "q_input_norm.bias", &self.qb, 0, dim },
++            .{ "k_norm.weight", &self.kw, 0, 128 },
++            .{ "k_norm.bias", &self.kb, 0, 128 },
++            .{ "wq_b.weight", &self.query, 512, dim },
++            .{ "wk.weight", &self.key, 128, dim },
++            .{ "weights_proj.weight", &self.mix, 4, dim },
++        }) |e| {
++            if (std.mem.eql(u8, name, e[0])) return .{ .index_bf16 = .{ .dst = e[1], .rows = e[2], .cols = e[3] } };
++        }
++        return null;
++    }
++};
++
++pub const Runtime = struct {
++    active: bool = false,
++    tmp: Ptr = 0,
++    q: Ptr = 0,
++    k: Ptr = 0,
++    mix: Ptr = 0,
++    scores: Ptr = 0,
++    selected: Ptr = 0,
++
++    pub fn init(self: *Runtime, eng: anytype) !void {
++        if (!self.active) return;
++        const cfg = eng.cfg.dsa;
++        if (cfg.n_heads != 4 or cfg.head_dim != 128 or cfg.topk != 2048 or !cfg.fp8_indexer or
++            eng.cfg.dim != 3072 or eng.max_seq > 1048576) return error.UnsupportedIndexer;
++        for (eng.layers) |layer| {
++            if (layer.spec.mixer != .sparse_mqa) continue;
++            const w = layer.mqa.index;
++            if (w.qw == 0 or w.qb == 0 or w.kw == 0 or w.kb == 0 or
++                w.query == 0 or w.key == 0 or w.mix == 0) return error.MissingIndexerWeights;
++        }
++        for (eng.mqa_pools) |*pool| {
++            pool.index_cache = try eng.trackAlloc(@as(usize, eng.num_slots) * eng.max_seq * 128 * 2);
++        }
++        const mb = types.MAX_PREFILL_CHUNK;
++        self.tmp = try eng.trackAlloc(mb * eng.cfg.dim * 2);
++        self.q = try eng.trackAlloc(mb * 512 * 2);
++        self.k = try eng.trackAlloc(mb * 128 * 2);
++        self.mix = try eng.trackAlloc(mb * 4 * 2);
++        self.scores = try eng.trackAlloc(@as(usize, eng.max_seq) * tile * 4);
++        self.selected = try eng.trackAlloc(mb * 2048 * 4);
++    }
++
++    fn norm(eng: anytype, x: Ptr, w: Ptr, bias: Ptr, y: Ptr, rows: i32, width: i32) !void {
++        var input = x;
++        var weight = w;
++        var shift = bias;
++        var output = y;
++        var n = width;
++        var eps = eng.cfg.dsa.norm_eps;
++        var args = [_]?*anyopaque{ &input, &weight, &shift, &output, &n, &eps };
++        try eng.cuda.launchOn(eng.stream, eng.k.index_norm, .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    }
++
++    pub fn record(self: *Runtime, eng: anytype, w: Weights, cache: Ptr, rows: i32, dim: i32) !void {
++        try norm(eng, eng.norm_buf, w.qw, w.qb, self.tmp, rows, dim);
++        try types.gemmBf16(eng, w.query, self.tmp, self.q, rows, 512, dim);
++        try types.gemmBf16(eng, w.key, eng.norm_buf, self.tmp, rows, 128, dim);
++        try types.gemmBf16(eng, w.mix, eng.norm_buf, self.mix, rows, 4, dim);
++        try norm(eng, self.tmp, w.kw, w.kb, self.k, rows, 128);
++        var keys = cache;
++        var slots = eng.d_slot_ids;
++        var pos = eng.d_positions;
++        var stride: i32 = @intCast(eng.max_seq);
++        var prep = [_]?*anyopaque{ &self.q, &self.k, &keys, &slots, &pos, &stride };
++        try eng.cuda.launchOn(eng.stream, eng.k.index_cache, .{ @intCast(rows), 1, 1 }, .{ 160, 1, 1 }, 0, &prep);
++        var off: i32 = 0;
++        while (off < rows) : (off += tile) {
++            const count: u32 = @intCast(@min(rows - off, tile));
++            var score = [_]?*anyopaque{ &self.q, &keys, &self.mix, &slots, &pos, &self.scores, &stride, &off };
++            try eng.cuda.launchOn(eng.stream, eng.k.index_scores, .{ if (rows > 16) 32 else 256, count, 1 }, .{ 256, 1, 1 }, 0, &score);
++            var select = [_]?*anyopaque{ &self.scores, &pos, &self.selected, &stride, &off };
++            try eng.cuda.launchOn(eng.stream, eng.k.index_select, .{ count, 1, 1 }, .{ 256, 1, 1 }, 0, &select);
++        }
++    }
++};
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -199,11 +199,14 @@
+     // 2. res_buf = mtp_linear(concat_in) [B, dim]
+     try types.gemmFp8(eng, w.linear, eng.mtp.concat_in, eng.mtp.res_buf, B, dim, 2 * dim);
+
++    // KV-only warmup must preserve every base hidden row, including a one-token tail.
++    // No MoE runs in this mode, so the shortcut workspace is free.
++    const attn_input = if (output == null) eng.shortcut_buf else eng.norm_buf;
+     // 3. Pre-norms on res_buf BEFORE attention (both attn_norm and shortcut_moe_pre_norm!)
+     {
+         var px = eng.mtp.res_buf;
+         var pw = w.attn_norm;
+-        var po = eng.norm_buf;
++        var po = attn_input;
+         var pb = B;
+         var pd = dim;
+         var peps: f32 = eng.cfg.norm_eps;
+@@ -225,13 +228,13 @@
+     const q_total: i32 = @intCast(eng.cfg.n_heads * eng.cfg.head_dim);
+     const hd: i32 = @intCast(eng.cfg.head_dim);
+     if (output != null) {
+-        try types.gemmFp8(eng, w.mqa.wq, eng.norm_buf, eng.mqa_q, B, q_total, dim);
+-        try types.gemmFp8Reuse(eng, w.mqa.wk, eng.norm_buf, eng.mqa_k, B, hd, dim);
++        try types.gemmFp8(eng, w.mqa.wq, attn_input, eng.mqa_q, B, q_total, dim);
++        try types.gemmFp8Reuse(eng, w.mqa.wk, attn_input, eng.mqa_k, B, hd, dim);
+     } else {
+         // Without Q, K owns activation quantization for both projections.
+-        try types.gemmFp8(eng, w.mqa.wk, eng.norm_buf, eng.mqa_k, B, hd, dim);
+-    }
+-    try types.gemmFp8Reuse(eng, w.mqa.wv, eng.norm_buf, eng.mqa_v, B, hd, dim);
++        try types.gemmFp8(eng, w.mqa.wk, attn_input, eng.mqa_k, B, hd, dim);
++    }
++    try types.gemmFp8Reuse(eng, w.mqa.wv, attn_input, eng.mqa_v, B, hd, dim);
+     {
+         var pk = eng.mqa_k;
+         var pv = eng.mqa_v;
+@@ -263,13 +266,9 @@
+         var phd = hd;
+         var ptk: i32 = @intCast(eng.cfg.dsa.topk);
+         var pscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.cfg.head_dim)));
+-        if (B >= 32 and eng.cfg.n_heads == 16 and eng.cfg.head_dim == 256) {
+-            var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &ptk, &pscale };
+-            try eng.cuda.launchOn(eng.stream, eng.k.sparse_mqa_fp8_tc, .{ @intCast(@divTrunc(B + 1, 2)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+-        } else {
+-            var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale };
+-            try eng.cuda.launchOn(eng.stream, eng.k.sparse_mqa_fp8_tiled, .{ (eng.cfg.n_heads + 7) / 8, @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &args);
+-        }
++        var window_only: CUdeviceptr = 0;
++        var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale, &window_only };
++        try eng.cuda.launchOn(eng.stream, eng.k.sparse_mqa_fp8_tiled, .{ (eng.cfg.n_heads + 7) / 8, @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &args);
+     }
+     try types.gemmFp8(eng, w.mqa.wo, eng.mqa_out, eng.mixer_out, B, dim, q_total);
+
+@@ -417,7 +416,7 @@
+     }
+ }
+
+-/// Lossless sampled MTP-3 speculative decode for B==1 (temperature > 0, top_p >= 0.999, any min_p).
++/// Lossless sampled MTP-3 speculative decode for B==1 (temperature > 0, top_p >= 0.9999, any min_p).
+ pub fn forwardMtpSampled(
+     self: anytype,
+     slot: i32,
+diff --git a/zig/src/families/mistral5/cuda_prefix.zig b/zig/src/families/mistral5/cuda_prefix.zig
+--- a/zig/src/families/mistral5/cuda_prefix.zig
++++ b/zig/src/families/mistral5/cuda_prefix.zig
+@@ -8,7 +8,12 @@
+ pub const SlotPrefix = struct {
+     // Live token sequence currently reflected in slot's GDP + MQA + MTP caches.
+     live_tokens: std.ArrayList(u32) = .empty,
+-    // Prompt-end checkpoint (saved right after prefill when prompt >= 64 tokens).
++    end: Snapshot = .{},
++    boundary: Snapshot = .{},
++    last_used: u64 = 0,
++};
++
++const Snapshot = struct {
+     snap_tokens: std.ArrayList(u32) = .empty,
+     snap_s: []CUdeviceptr = &.{},
+     snap_q: []CUdeviceptr = &.{},
+@@ -18,7 +23,7 @@
+     snap_valid: bool = false,
+ };
+
+-pub const MatchKind = enum { none, live, snap };
++pub const MatchKind = enum { none, live, snap, boundary };
+
+ pub const PrefixMatch = struct {
+     slot: usize = 0,
+@@ -28,6 +33,7 @@
+
+ pub const PrefixCache = struct {
+     slots: []SlotPrefix = &.{},
++    clock: u64 = 0,
+     n_gdp: usize = 0,
+     s_bytes: usize = 0,
+     q_bytes: usize = 0,
+@@ -49,19 +55,21 @@
+         const dim_bytes: usize = cfg.dim * 2;
+
+         const slots = try eng.a.alloc(SlotPrefix, ns);
+-        for (slots) |*sp| {
+-            sp.* = .{};
+-            sp.snap_s = try eng.a.alloc(CUdeviceptr, n_gdp);
+-            sp.snap_q = try eng.a.alloc(CUdeviceptr, n_gdp);
+-            sp.snap_k = try eng.a.alloc(CUdeviceptr, n_gdp);
+-            sp.snap_v = try eng.a.alloc(CUdeviceptr, n_gdp);
+-            for (0..n_gdp) |l| {
+-                sp.snap_s[l] = try eng.trackAlloc(s_bytes);
+-                sp.snap_q[l] = try eng.trackAlloc(q_bytes);
+-                sp.snap_k[l] = try eng.trackAlloc(k_bytes);
+-                sp.snap_v[l] = try eng.trackAlloc(v_bytes);
++        for (slots) |*slot| {
++            slot.* = .{};
++            for ([_]*Snapshot{ &slot.end, &slot.boundary }) |sp| {
++                sp.snap_s = try eng.a.alloc(CUdeviceptr, n_gdp);
++                sp.snap_q = try eng.a.alloc(CUdeviceptr, n_gdp);
++                sp.snap_k = try eng.a.alloc(CUdeviceptr, n_gdp);
++                sp.snap_v = try eng.a.alloc(CUdeviceptr, n_gdp);
++                for (0..n_gdp) |l| {
++                    sp.snap_s[l] = try eng.trackAlloc(s_bytes);
++                    sp.snap_q[l] = try eng.trackAlloc(q_bytes);
++                    sp.snap_k[l] = try eng.trackAlloc(k_bytes);
++                    sp.snap_v[l] = try eng.trackAlloc(v_bytes);
++                }
++                sp.snap_last_h = try eng.trackAlloc(dim_bytes);
+             }
+-            sp.snap_last_h = try eng.trackAlloc(dim_bytes);
+         }
+         return .{
+             .slots = slots,
+@@ -77,11 +85,13 @@
+     pub fn deinit(self: *PrefixCache, a: Allocator) void {
+         for (self.slots) |*sp| {
+             sp.live_tokens.deinit(a);
+-            sp.snap_tokens.deinit(a);
+-            if (sp.snap_s.len > 0) a.free(sp.snap_s);
+-            if (sp.snap_q.len > 0) a.free(sp.snap_q);
+-            if (sp.snap_k.len > 0) a.free(sp.snap_k);
+-            if (sp.snap_v.len > 0) a.free(sp.snap_v);
++            for ([_]*Snapshot{ &sp.end, &sp.boundary }) |snap| {
++                snap.snap_tokens.deinit(a);
++                if (snap.snap_s.len > 0) a.free(snap.snap_s);
++                if (snap.snap_q.len > 0) a.free(snap.snap_q);
++                if (snap.snap_k.len > 0) a.free(snap.snap_k);
++                if (snap.snap_v.len > 0) a.free(snap.snap_v);
++            }
+         }
+         if (self.slots.len > 0) a.free(self.slots);
+         self.slots = &.{};
+@@ -92,13 +102,14 @@
+     pub fn findBestIdle(self: *const PrefixCache, idle_mask: []const bool, prompt: []const u32) ?PrefixMatch {
+         if (prompt.len == 0) return null;
+         var best: ?PrefixMatch = null;
+-        var best_empty: ?usize = null;
++        var oldest: u64 = std.math.maxInt(u64);
+         const max_usable = if (prompt.len > 1) prompt.len - 1 else 0;
+         for (self.slots, 0..) |*sp, sl| {
+             if (!idle_mask[sl]) continue;
+-            if (best == null) best = .{ .slot = sl, .kind = .none, .matched = 0 };
+-            if (best_empty == null and sp.live_tokens.items.len == 0 and !sp.snap_valid) best_empty = sl;
+-            if (max_usable == 0) continue;
++            if (best == null or (best.?.matched == 0 and sp.last_used < oldest)) {
++                best = .{ .slot = sl };
++                oldest = sp.last_used;
++            }
+
+             const live_len = sp.live_tokens.items.len;
+             if (live_len > 0 and live_len <= max_usable and std.mem.eql(u32, sp.live_tokens.items, prompt[0..live_len])) {
+@@ -106,25 +117,23 @@
+                     best = .{ .slot = sl, .kind = .live, .matched = live_len };
+                 }
+             }
+-            if (sp.snap_valid) {
+-                const sn_len = sp.snap_tokens.items.len;
+-                if (sn_len > 0 and sn_len <= prompt.len and std.mem.eql(u32, sp.snap_tokens.items, prompt[0..sn_len])) {
+-                    if (sn_len > best.?.matched) {
+-                        best = .{ .slot = sl, .kind = .snap, .matched = sn_len };
+-                    }
++            for ([_]*const Snapshot{ &sp.end, &sp.boundary }, [_]MatchKind{ .snap, .boundary }) |snap, kind| {
++                const n = snap.snap_tokens.items.len;
++                if (snap.snap_valid and n > best.?.matched and n <= prompt.len and
++                    std.mem.eql(u32, snap.snap_tokens.items, prompt[0..n]))
++                {
++                    best = .{ .slot = sl, .kind = kind, .matched = n };
+                 }
+             }
+-        }
+-        if (best) |b| {
+-            if (b.matched == 0) if (best_empty) |es| return .{ .slot = es, .kind = .none, .matched = 0 };
+         }
+         return best;
+     }
+
+-    /// Saves the slot's current GDP state + last hidden state as its prompt-end snapshot (only ~30 MB D2D = 0.1 ms).
+-    pub fn savePromptSnap(self: *PrefixCache, eng: anytype, slot: usize, prompt: []const u32, last_h: CUdeviceptr) !void {
++    /// Saves the slot's current GDP state + last hidden state as its prompt or chunk checkpoint.
++    pub fn savePromptSnap(self: *PrefixCache, eng: anytype, slot: usize, prompt: []const u32, last_h: CUdeviceptr, boundary: bool) !void {
+         if (prompt.len < 64) return;
+-        const sp = &self.slots[slot];
++        const sp = if (boundary) &self.slots[slot].boundary else &self.slots[slot].end;
++        sp.snap_valid = false;
+         for (eng.gdp_pools, 0..) |gp, l| {
+             try eng.cuda.dtodAsync(sp.snap_s[l], gp.s_pool + slot * self.s_bytes, self.s_bytes, eng.stream);
+             try eng.cuda.dtodAsync(sp.snap_q[l], gp.q_conv_pool + slot * self.q_bytes, self.q_bytes, eng.stream);
+@@ -137,9 +146,10 @@
+         sp.snap_valid = true;
+     }
+
+-    /// Restores the slot's GDP state from its prompt-end snapshot (MQA + MTP KV caches [0..snap_len) are still intact!).
+-    pub fn restorePromptSnap(self: *const PrefixCache, eng: anytype, slot: usize) !CUdeviceptr {
+-        const sp = &self.slots[slot];
++    /// Rewinding to a chunk invalidates any prompt-end checkpoint beyond it.
++    pub fn restorePromptSnap(self: *PrefixCache, eng: anytype, slot: usize, boundary: bool) !CUdeviceptr {
++        if (boundary) self.slots[slot].end.snap_valid = false;
++        const sp = if (boundary) &self.slots[slot].boundary else &self.slots[slot].end;
+         for (eng.gdp_pools, 0..) |gp, l| {
+             try eng.cuda.dtodAsync(gp.s_pool + slot * self.s_bytes, sp.snap_s[l], self.s_bytes, eng.stream);
+             try eng.cuda.dtodAsync(gp.q_conv_pool + slot * self.q_bytes, sp.snap_q[l], self.q_bytes, eng.stream);
+@@ -151,17 +161,20 @@
+
+     pub fn setLivePrompt(self: *PrefixCache, a: Allocator, slot: usize, prompt: []const u32) !void {
+         const sp = &self.slots[slot];
++        self.clock += 1;
++        sp.last_used = self.clock;
+         sp.live_tokens.clearRetainingCapacity();
+         try sp.live_tokens.appendSlice(a, prompt);
+     }
+
+     pub fn appendLiveToken(self: *PrefixCache, a: Allocator, slot: usize, tok: u32) void {
+-        self.slots[slot].live_tokens.append(a, tok) catch {};
++        self.slots[slot].live_tokens.append(a, tok) catch self.invalidateSlot(slot);
+     }
+
+     pub fn invalidateSlot(self: *PrefixCache, slot: usize) void {
+         self.slots[slot].live_tokens.clearRetainingCapacity();
+-        self.slots[slot].snap_valid = false;
+-        self.slots[slot].snap_tokens.clearRetainingCapacity();
++        self.slots[slot].end.snap_valid = false;
++        self.slots[slot].boundary.snap_valid = false;
++        self.slots[slot].last_used = 0;
+     }
+ };
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -26,7 +26,7 @@
+     quantize_bf16_to_fp8: CUfunction,
+     quant_x_fp8_row: CUfunction,
+     epilogue_scale_bf16_inplace: CUfunction,
+-    f32_to_bf16: CUfunction,
++    reduce_routes: CUfunction,
+     fp8_gemm_n2: CUfunction,
+     fp8_lm_head_argmax_part: CUfunction,
+     argmax_reduce: CUfunction,
+@@ -47,6 +47,11 @@
+     gdp_rollback_snap: CUfunction,
+     kv_write_fp8_batch: CUfunction,
+     sparse_mqa_fp8_tiled: CUfunction,
++    index_norm: CUfunction,
++    index_cache: CUfunction,
++    index_scores: CUfunction,
++    index_select: CUfunction,
++    stage_kv: CUfunction,
+     sparse_mqa_fp8_tc: CUfunction,
+     mtp_prep_input: CUfunction,
+     mtp_advance_step: CUfunction,
+@@ -70,7 +75,7 @@
+             .quantize_bf16_to_fp8 = try c.getFn(mod, "tf_ml5_quantize_bf16_to_fp8"),
+             .quant_x_fp8_row = try c.getFn(mod, "tf_ml5_quant_x_fp8_row"),
+             .epilogue_scale_bf16_inplace = try c.getFn(mod, "tf_ml5_epilogue_scale_bf16_inplace"),
+-            .f32_to_bf16 = try c.getFn(mod, "tf_ml5_f32_to_bf16"),
++            .reduce_routes = try c.getFn(mod, "tf_ml5_reduce_routes"),
+             .fp8_gemm_n2 = try c.getFn(mod, "tf_ml5_fp8_gemm_n2"),
+             .fp8_lm_head_argmax_part = try c.getFn(mod, "tf_ml5_fp8_lm_head_argmax_part"),
+             .argmax_reduce = try c.getFn(mod, "tf_ml5_argmax_reduce"),
+@@ -91,7 +96,12 @@
+             .gdp_rollback_snap = try c.getFn(mod, "tf_ml5_gdp_rollback_snap"),
+             .kv_write_fp8_batch = try c.getFn(mod, "tf_ml5_kv_write_fp8_batch"),
+             .sparse_mqa_fp8_tiled = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_tiled"),
+-            .sparse_mqa_fp8_tc = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_tc"),
++            .index_norm = try c.getFn(mod, "tf_ml5_index_norm"),
++            .index_cache = try c.getFn(mod, "tf_ml5_index_cache"),
++            .index_scores = try c.getFn(mod, "tf_ml5_index_scores"),
++            .index_select = try c.getFn(mod, "tf_ml5_index_select"),
++            .stage_kv = try c.getFn(mod, "tf_ml5_stage_kv"),
++            .sparse_mqa_fp8_tc = try c.getFn(mod, "tf_ml5_sparse_mqa_staged_tc"),
+             .mtp_prep_input = try c.getFn(mod, "tf_ml5_mtp_prep_input"),
+             .mtp_advance_step = try c.getFn(mod, "tf_ml5_mtp_advance_step"),
+             .add_rms_norm = try c.getFn(mod, "tf_ml5_add_rms_norm"),
+@@ -126,6 +136,7 @@
+ };
+
+ pub const SparseMqaWeights = struct {
++    index: @import("cuda_index.zig").Weights = .{},
+     wq: Fp8Linear = .{},
+     wk: Fp8Linear = .{},
+     wv: Fp8Linear = .{},
+@@ -175,6 +186,7 @@
+ };
+
+ pub const MqaPool = struct {
++    index_cache: CUdeviceptr = 0,
+     k_pool: CUdeviceptr = 0,
+     ks_pool: CUdeviceptr = 0,
+     v_pool: CUdeviceptr = 0,
+@@ -184,6 +196,7 @@
+ pub const Target = union(enum) {
+     alloc_into: *CUdeviceptr,
+     copy_at: CUdeviceptr,
++    index_bf16: struct { dst: *CUdeviceptr, rows: usize, cols: usize },
+     quant_fp8: *Fp8Linear,
+ };
+
+@@ -301,6 +314,7 @@
+     self.gdp_g = try self.trackAlloc(mb * cfg.gdp.n_v_heads * 4);
+     self.gdp_out = try self.trackAlloc(mb * o_dim * 2);
+     self.gdp_norm_out = try self.trackAlloc(mb * o_dim * 2);
++    self.staged_kv = try self.trackAlloc((mb + cfg.dsa.topk) * cfg.head_dim * 4);
+     self.mqa_q = try self.trackAlloc(mb * @as(usize, cfg.n_heads) * cfg.head_dim * 2);
+     self.mqa_k = try self.trackAlloc(mb * @as(usize, cfg.head_dim) * 2);
+     self.mqa_v = try self.trackAlloc(mb * @as(usize, cfg.head_dim) * 2);
+@@ -311,7 +325,7 @@
+     self.latent_in = try self.trackAlloc(mb * latent * 2);
+     self.moe_inter = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
+     self.latent_out = try self.trackAlloc(mb * latent * 2);
+-    self.latent_out_f32 = try self.trackAlloc(mb * latent * 4);
++    self.latent_out_f32 = try self.trackAlloc(mb * cfg.moe.num_experts_per_tok * latent * 4);
+     self.latent_norm = try self.trackAlloc(mb * latent * 2);
+     self.moe_offsets = try self.trackAlloc((E + 1) * 4);
+     self.moe_sorted_tok = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * 4);
+@@ -392,6 +406,16 @@
+             }
+
+             switch (dest) {
++                .index_bf16 => |target| {
++                    const shape = obj.get("shape").?.array.items;
++                    if (!std.mem.eql(u8, obj.get("dtype").?.string, "BF16") or
++                        shape.len != (if (target.rows == 0) @as(usize, 1) else 2) or
++                        shape[shape.len - 1].integer != target.cols or
++                        (target.rows != 0 and shape[0].integer != target.rows) or
++                        nbytes != 2 * @max(target.rows, 1) * target.cols) return error.BadIndexerWeight;
++                    target.dst.* = try eng.trackAlloc(nbytes);
++                    try eng.cuda.htod(target.dst.*, stage[0..nbytes]);
++                },
+                 .alloc_into => |slot_ptr| {
+                     const gpu = try eng.trackAlloc(nbytes);
+                     try eng.cuda.htod(gpu, stage[0..nbytes]);
+@@ -455,11 +479,9 @@
+     if (B <= 32) return 32;
+     if (B <= 64) return 64;
+     if (B <= 128) return 128;
+-    if (B <= 256) return 256;
+-    if (B <= 512) return 512;
+-    if (B <= 1024) return 1024;
+-    if (B <= 2048) return 2048;
+-    return 4096;
++    // All prefill operands have MAX_PREFILL_CHUNK rows. Bound plan count for
++    // variable suffix lengths and avoid padding 2049 rows all the way to 4096.
++    return @divTrunc(B + 255, 256) * 256;
+ }
+
+ pub fn gemmFp8(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+@@ -510,7 +532,7 @@
+
+ pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+     if (B >= 16 and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
+-        if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), false, eng.stream)) return;
++        if (eng.cublas.?.runBf16(w, x, y, @intCast(bucketM(B)), @intCast(N), @intCast(K), false, eng.stream)) return;
+     }
+     var pw = w;
+     var px = x;
+@@ -524,7 +546,7 @@
+
+ pub fn gemmF32(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+     if (B >= 16 and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
+-        if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), true, eng.stream)) return;
++        if (eng.cublas.?.runBf16(w, x, y, @intCast(bucketM(B)), @intCast(N), @intCast(K), true, eng.stream)) return;
+     }
+     var pw = w;
+     var px = x;
+@@ -681,7 +703,6 @@
+             var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
+             try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_tc, .{ @intCast(@divTrunc(hidden_e + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
+         }
+-        try self.cuda.zeroAsync(self.latent_out_f32, @as(usize, @intCast(B)) * @as(usize, @intCast(latent)) * 4, self.stream);
+         {
+             var px = self.moe_inter;
+             var pc = m.w2_codes;
+@@ -703,9 +724,10 @@
+         {
+             var pin = self.latent_out_f32;
+             var po = self.latent_out;
+-            var pn: i64 = @as(i64, B) * latent;
+-            var args = [_]?*anyopaque{ &pin, &po, &pn };
+-            try self.cuda.launchOn(self.stream, self.k.f32_to_bf16, .{ @intCast(@divTrunc(pn + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++            var width = latent;
++            var routes = topk;
++            var args = [_]?*anyopaque{ &pin, &po, &width, &routes };
++            try self.cuda.launchOn(self.stream, self.k.reduce_routes, .{ @intCast(@divTrunc(latent + 255, 256)), @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+     } else {
+         {
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -88,6 +88,7 @@
+     accepted_total: u64 = 0,
+     requests_started: u64 = 0,
+     prefilling_count: usize = 0,
++    interleaved_ns: i64 = 0,
+     /// Decode rounds of the last 2 s (tokens landed, and when): the live decode rate is their sum over the window.
+     marks: [512]Mark = @splat(.{}),
+     mark_head: usize = 0,
+@@ -212,6 +213,7 @@
+                     self.mu.unlock(self.io);
+                 }
+                 const t0 = std.Io.Clock.awake.now(self.io);
++                self.interleaved_ns = 0;
+                 const first_tok = self.eng.forwardPrefillFrom(
+                     req.slot,
+                     req.prompt_ids,
+@@ -221,6 +223,7 @@
+                     req.top_p,
+                     req.min_p,
+                     &req.rng,
++                    self,
+                 ) catch {
+                     self.mu.lockUncancelable(self.io);
+                     self.prefilling_count -= 1;
+@@ -230,7 +233,7 @@
+                     continue;
+                 };
+                 const t1 = std.Io.Clock.awake.now(self.io);
+-                req.prefill_ns = @intCast(t1.nanoseconds - t0.nanoseconds);
++                req.prefill_ns = @intCast(t1.nanoseconds - t0.nanoseconds - self.interleaved_ns);
+                 req.decode_start_ns = @intCast(t1.nanoseconds);
+                 req.pos = @intCast(req.prompt_ids.len);
+                 req.next_tok = first_tok;
+@@ -267,176 +270,195 @@
+                 }
+             }
+
+-            // 2. Gather all active decoding slots.
+-            var slots: [engine_mod.MAX_DECODE_SLOTS]i32 = undefined;
+-            var tids: [engine_mod.MAX_DECODE_SLOTS]i32 = undefined;
+-            var pos_arr: [engine_mod.MAX_DECODE_SLOTS]i32 = undefined;
+-            var temps: [engine_mod.MAX_DECODE_SLOTS]f32 = undefined;
+-            var top_ps: [engine_mod.MAX_DECODE_SLOTS]f32 = undefined;
+-            var min_ps: [engine_mod.MAX_DECODE_SLOTS]f32 = undefined;
+-            var rngs: [engine_mod.MAX_DECODE_SLOTS]*std.Random.DefaultPrng = undefined;
+-            var reqs: [engine_mod.MAX_DECODE_SLOTS]*ReqState = undefined;
+-            var out_toks: [engine_mod.MAX_DECODE_SLOTS]u32 = undefined;
+-            var B: usize = 0;
+-
++            if (!self.decodeRound(null)) return;
++        }
++    }
++
++    // Only the scheduler thread changes active slots. Let existing streams
++    // progress between long prefill chunks without admitting a nested prefill.
++    pub fn betweenChunks(self: *Scheduler, slot: usize) !bool {
++        for (self.active, 0..) |req, i| {
++            if (i == slot or req == null) continue;
++            try self.eng.cuda.syncStream(self.eng.stream);
++            const start = std.Io.Clock.awake.now(self.io);
++            _ = self.decodeRound(slot);
++            self.interleaved_ns += @intCast(std.Io.Clock.awake.now(self.io).nanoseconds - start.nanoseconds);
++            return true;
++        }
++        return false;
++    }
++
++    fn decodeRound(self: *Scheduler, excluded: ?usize) bool {
++        // 2. Gather all active decoding slots.
++        var slots: [engine_mod.MAX_DECODE_SLOTS]i32 = undefined;
++        var tids: [engine_mod.MAX_DECODE_SLOTS]i32 = undefined;
++        var pos_arr: [engine_mod.MAX_DECODE_SLOTS]i32 = undefined;
++        var temps: [engine_mod.MAX_DECODE_SLOTS]f32 = undefined;
++        var top_ps: [engine_mod.MAX_DECODE_SLOTS]f32 = undefined;
++        var min_ps: [engine_mod.MAX_DECODE_SLOTS]f32 = undefined;
++        var rngs: [engine_mod.MAX_DECODE_SLOTS]*std.Random.DefaultPrng = undefined;
++        var reqs: [engine_mod.MAX_DECODE_SLOTS]*ReqState = undefined;
++        var out_toks: [engine_mod.MAX_DECODE_SLOTS]u32 = undefined;
++        var B: usize = 0;
++
++        {
++            self.mu.lockUncancelable(self.io);
++            defer self.mu.unlock(self.io);
++            for (self.active, 0..) |mreq, sl| {
++                if (excluded == sl) continue;
++                if (mreq) |r| {
++                    r.mu.lockUncancelable(self.io);
++                    const canc = r.cancelled;
++                    r.mu.unlock(self.io);
++                    if (canc) {
++                        r.markDone("cancelled", false);
++                        self.active[sl] = null;
++                        continue;
++                    }
++                    slots[B] = @intCast(sl);
++                    tids[B] = @intCast(r.next_tok);
++                    pos_arr[B] = @intCast(r.pos);
++                    temps[B] = r.temperature;
++                    top_ps[B] = r.top_p;
++                    min_ps[B] = r.min_p;
++                    rngs[B] = &r.rng;
++                    reqs[B] = r;
++                    B += 1;
++                }
++            }
++            if (excluded == null and B == 0 and self.pending.items.len == 0) {
++                if (self.stop_flag) return false;
++                self.cond.waitUncancelable(self.io, &self.mu);
++            }
++        }
++        if (B == 0) return true;
++
++        // 3. Adaptive: MTP-3 at B==1 (both greedy and lossless sampled), plain M=B at B>=2.
++        const can_mtp_pos = B == 1 and self.eng.mtp.w.loaded and pos_arr[0] >= 1 and
++            pos_arr[0] + @as(i32, @intCast(engine_mod.VERIFY_K)) < @as(i32, @intCast(self.eng.max_seq));
++        const use_greedy_mtp = can_mtp_pos and temps[0] <= 0.0;
++        const use_sampled_mtp = can_mtp_pos and temps[0] > 0.0 and top_ps[0] >= 0.9999;
++
++        if (use_greedy_mtp or use_sampled_mtp) {
++            var spec_toks: [engine_mod.MAX_VERIFY_SEQS][engine_mod.VERIFY_K]u32 = undefined;
++            var spec_cnts: [engine_mod.MAX_VERIFY_SEQS]usize = undefined;
++            const td_s = std.Io.Clock.awake.now(self.io);
++            const mtp_res = if (use_greedy_mtp)
++                self.eng.forwardMtpBatch(slots[0..B], tids[0..B], pos_arr[0..B], &spec_toks, &spec_cnts)
++            else
++                self.eng.forwardMtpSampled(slots[0], tids[0], pos_arr[0], temps[0], top_ps[0], min_ps[0], rngs[0], &spec_toks[0], &spec_cnts[0]);
++            mtp_res catch {
++                for (0..B) |i| {
++                    reqs[i].markDone("error", true);
++                    self.releaseSlot(reqs[i].slot);
++                }
++                return true;
++            };
++            const td_e = std.Io.Clock.awake.now(self.io);
++            const round_ns: u64 = @intCast(@max(td_e.nanoseconds - td_s.nanoseconds, 1));
++            const now_ns: i64 = @intCast(td_e.nanoseconds);
++            var round_toks: u64 = 0;
++            var round_acc: u64 = 0;
++            for (0..B) |i| {
++                round_toks += spec_cnts[i];
++                round_acc += spec_cnts[i] - 1;
++            }
+             {
+                 self.mu.lockUncancelable(self.io);
+                 defer self.mu.unlock(self.io);
+-                for (self.active, 0..) |mreq, sl| {
+-                    if (mreq) |r| {
+-                        r.mu.lockUncancelable(self.io);
+-                        const canc = r.cancelled;
+-                        r.mu.unlock(self.io);
+-                        if (canc) {
+-                            r.markDone("cancelled", false);
+-                            self.active[sl] = null;
+-                            continue;
+-                        }
+-                        slots[B] = @intCast(sl);
+-                        tids[B] = @intCast(r.next_tok);
+-                        pos_arr[B] = @intCast(r.pos);
+-                        temps[B] = r.temperature;
+-                        top_ps[B] = r.top_p;
+-                        min_ps[B] = r.min_p;
+-                        rngs[B] = &r.rng;
+-                        reqs[B] = r;
+-                        B += 1;
++                self.completion_tokens_total += round_toks;
++                self.decode_ns_total += round_ns;
++                self.drafted_total += @as(u64, B) * engine_mod.MTP_DEPTH;
++                self.accepted_total += round_acc;
++                self.markDecode(td_e.nanoseconds, round_toks);
++                self.decode_rounds_total += 1;
++            }
++            for (0..B) |i| {
++                const r = reqs[i];
++                const cnt = spec_cnts[i];
++                for (0..cnt) |k| {
++                    const tok = spec_toks[i][k];
++                    r.pos += 1;
++                    r.next_tok = tok;
++                    if (tok == chat_mod.Special.eos) {
++                        r.decode_end_ns = now_ns;
++                        r.markDone("stop", false);
++                        self.releaseSlot(r.slot);
++                        break;
+                     }
+-                }
+-                if (B == 0 and self.pending.items.len == 0) {
+-                    if (self.stop_flag) return;
+-                    self.cond.waitUncancelable(self.io, &self.mu);
+-                    continue;
+-                }
+-            }
+-            if (B == 0) continue;
+-
+-            // 3. Adaptive: MTP-3 at B==1 (both greedy and lossless sampled), plain M=B at B>=2.
+-            const can_mtp_pos = B == 1 and self.eng.mtp.w.loaded and pos_arr[0] >= 1 and
+-                pos_arr[0] + @as(i32, @intCast(engine_mod.VERIFY_K)) < @as(i32, @intCast(self.eng.max_seq));
+-            const use_greedy_mtp = can_mtp_pos and temps[0] <= 0.0;
+-            const use_sampled_mtp = can_mtp_pos and temps[0] > 0.0 and top_ps[0] >= 0.999;
+-
+-            if (use_greedy_mtp or use_sampled_mtp) {
+-                var spec_toks: [engine_mod.MAX_VERIFY_SEQS][engine_mod.VERIFY_K]u32 = undefined;
+-                var spec_cnts: [engine_mod.MAX_VERIFY_SEQS]usize = undefined;
+-                const td_s = std.Io.Clock.awake.now(self.io);
+-                const mtp_res = if (use_greedy_mtp)
+-                    self.eng.forwardMtpBatch(slots[0..B], tids[0..B], pos_arr[0..B], &spec_toks, &spec_cnts)
+-                else
+-                    self.eng.forwardMtpSampled(slots[0], tids[0], pos_arr[0], temps[0], top_ps[0], min_ps[0], rngs[0], &spec_toks[0], &spec_cnts[0]);
+-                mtp_res catch {
+-                    for (0..B) |i| {
+-                        reqs[i].markDone("error", true);
+-                        self.releaseSlot(reqs[i].slot);
++                    r.generated += 1;
++                    r.pushToken(tok) catch {
++                        r.decode_end_ns = now_ns;
++                        r.markDone("error", true);
++                        self.releaseSlot(r.slot);
++                        break;
++                    };
++                    if (r.generated >= r.max_tokens or r.pos >= self.eng.max_seq) {
++                        r.decode_end_ns = now_ns;
++                        r.markDone("length", false);
++                        self.releaseSlot(r.slot);
++                        break;
+                     }
+-                    continue;
+-                };
+-                const td_e = std.Io.Clock.awake.now(self.io);
+-                const round_ns: u64 = @intCast(@max(td_e.nanoseconds - td_s.nanoseconds, 1));
+-                const now_ns: i64 = @intCast(td_e.nanoseconds);
+-                var round_toks: u64 = 0;
+-                var round_acc: u64 = 0;
+-                for (0..B) |i| {
+-                    round_toks += spec_cnts[i];
+-                    round_acc += spec_cnts[i] - 1;
+-                }
+-                {
+-                    self.mu.lockUncancelable(self.io);
+-                    defer self.mu.unlock(self.io);
+-                    self.completion_tokens_total += round_toks;
+-                    self.decode_ns_total += round_ns;
+-                    self.drafted_total += @as(u64, B) * engine_mod.MTP_DEPTH;
+-                    self.accepted_total += round_acc;
+-                    self.markDecode(td_e.nanoseconds, round_toks);
+-                    self.decode_rounds_total += 1;
+-                }
+-                for (0..B) |i| {
+-                    const r = reqs[i];
+-                    const cnt = spec_cnts[i];
+-                    for (0..cnt) |k| {
+-                        const tok = spec_toks[i][k];
+-                        r.pos += 1;
+-                        r.next_tok = tok;
+-                        if (tok == chat_mod.Special.eos) {
+-                            r.decode_end_ns = now_ns;
+-                            r.markDone("stop", false);
+-                            self.releaseSlot(r.slot);
+-                            break;
+-                        }
+-                        r.generated += 1;
+-                        r.pushToken(tok) catch {
+-                            r.decode_end_ns = now_ns;
+-                            r.markDone("error", true);
+-                            self.releaseSlot(r.slot);
+-                            break;
+-                        };
+-                        if (r.generated >= r.max_tokens or r.pos >= self.eng.max_seq) {
+-                            r.decode_end_ns = now_ns;
+-                            r.markDone("length", false);
+-                            self.releaseSlot(r.slot);
+-                            break;
+-                        }
+-                    }
+-                }
++                }
++            }
++            return true;
++        }
++
++        // Fallback: plain batched M=B CUDA Graph decode step across all active slots.
++        const tp_s = std.Io.Clock.awake.now(self.io);
++        self.eng.forwardDecodeBatch(
++            slots[0..B],
++            tids[0..B],
++            pos_arr[0..B],
++            temps[0..B],
++            top_ps[0..B],
++            min_ps[0..B],
++            rngs[0..B],
++            out_toks[0..B],
++        ) catch {
++            for (0..B) |i| {
++                reqs[i].markDone("error", true);
++                self.releaseSlot(reqs[i].slot);
++            }
++            return true;
++        };
++
++        const tp_e = std.Io.Clock.awake.now(self.io);
++        const p_ns: u64 = @intCast(@max(tp_e.nanoseconds - tp_s.nanoseconds, 1));
++        {
++            self.mu.lockUncancelable(self.io);
++            defer self.mu.unlock(self.io);
++            self.completion_tokens_total += B;
++            self.decode_ns_total += p_ns;
++            self.markDecode(tp_e.nanoseconds, B);
++            self.decode_rounds_total += 1;
++        }
++        const now_ns: i64 = @intCast(tp_e.nanoseconds);
++        for (0..B) |i| {
++            const r = reqs[i];
++            const tok = out_toks[i];
++            r.pos += 1;
++            r.next_tok = tok;
++            if (tok == chat_mod.Special.eos) {
++                r.decode_end_ns = now_ns;
++                r.markDone("stop", false);
++                self.releaseSlot(r.slot);
+                 continue;
+             }
+-
+-            // Fallback: plain batched M=B CUDA Graph decode step across all active slots.
+-            const tp_s = std.Io.Clock.awake.now(self.io);
+-            self.eng.forwardDecodeBatch(
+-                slots[0..B],
+-                tids[0..B],
+-                pos_arr[0..B],
+-                temps[0..B],
+-                top_ps[0..B],
+-                min_ps[0..B],
+-                rngs[0..B],
+-                out_toks[0..B],
+-            ) catch {
+-                for (0..B) |i| {
+-                    reqs[i].markDone("error", true);
+-                    self.releaseSlot(reqs[i].slot);
+-                }
++            r.generated += 1;
++            r.pushToken(tok) catch {
++                r.decode_end_ns = now_ns;
++                r.markDone("error", true);
++                self.releaseSlot(r.slot);
+                 continue;
+             };
+-
+-            const tp_e = std.Io.Clock.awake.now(self.io);
+-            const p_ns: u64 = @intCast(@max(tp_e.nanoseconds - tp_s.nanoseconds, 1));
+-            {
+-                self.mu.lockUncancelable(self.io);
+-                defer self.mu.unlock(self.io);
+-                self.completion_tokens_total += B;
+-                self.decode_ns_total += p_ns;
+-                self.markDecode(tp_e.nanoseconds, B);
+-                self.decode_rounds_total += 1;
+-            }
+-            const now_ns: i64 = @intCast(tp_e.nanoseconds);
+-            for (0..B) |i| {
+-                const r = reqs[i];
+-                const tok = out_toks[i];
+-                r.pos += 1;
+-                r.next_tok = tok;
+-                if (tok == chat_mod.Special.eos) {
+-                    r.decode_end_ns = now_ns;
+-                    r.markDone("stop", false);
+-                    self.releaseSlot(r.slot);
+-                    continue;
+-                }
+-                r.generated += 1;
+-                r.pushToken(tok) catch {
+-                    r.decode_end_ns = now_ns;
+-                    r.markDone("error", true);
+-                    self.releaseSlot(r.slot);
+-                    continue;
+-                };
+-                if (r.generated >= r.max_tokens or r.pos >= self.eng.max_seq) {
+-                    r.decode_end_ns = now_ns;
+-                    r.markDone("length", false);
+-                    self.releaseSlot(r.slot);
+-                }
+-            }
+-        }
++            if (r.generated >= r.max_tokens or r.pos >= self.eng.max_seq) {
++                r.decode_end_ns = now_ns;
++                r.markDone("length", false);
++                self.releaseSlot(r.slot);
++            }
++        }
++        return true;
+     }
+
+     fn admitOne(self: *Scheduler) ?*ReqState {

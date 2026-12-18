@@ -13,8 +13,10 @@
 
 Serve [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, `sm_121`). The model has 95.2B parameters, with 6.7B active per token. Both backends use native MXFP4 experts, three-token speculative decoding and a default context of 524,288 tokens across eight slots.
 
-- **TensorFold** is the default: a [native Zig and CUDA engine](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5) with the fastest decode, startup and follow-up turns. Choose it for interactive generation and repeated prompts.
-- **vLLM** runs Mistral's fork in Docker with a [GB10 patch for Humming](patches/0001-sm12x-mxfp4-routed-experts.patch). Choose it for tool calling, `/v1/responses` or [long first-time prompts](#prefill).
+- **TensorFold** is the default. The [native Zig and CUDA engine](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5) supports [function calls](#native-function-calls) in JSON and streaming chat completions. Choose it for interactive generation and repeated prompts.
+- **vLLM** runs Mistral's fork in Docker with a [GB10 patch for Humming](patches/0001-sm12x-mxfp4-routed-experts.patch). Choose it for `/v1/responses` or [long first-time prompts](#prefill).
+
+**Long-context recall** depends on the attention mode. TensorFold allocates 512K positions per slot, but its default sparse attention uses only the most recent 2,048 positions. For retrieval from earlier in a prompt, use vLLM or try [experimental learned attention](#learned-attention).
 
 [Quick start](#quick-start) · [Performance](#performance) · [Rebuild and benchmark](#rebuild-and-benchmark) · [Live telemetry](#4-live-telemetry-backendtensorfold)
 
@@ -24,7 +26,25 @@ All figures are from one NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, 
 
 ### Current TensorFold build
 
-These are the figures in the banner. The default build applies the [GB10 patch](#gb10-optimizations) to TensorFold [2b3f6355](https://github.com/davidkinnes/TensorFold/commit/2b3f6355fca961f380ed31f7d34ddc76b35cccf0); "Before" is the same commit without the patch, with the same context, slot count and request sequence. Measured with `scripts/tensorfold_bench.py`.
+The [prefill patch](patches/0003-tensorfold-prefill.patch) builds on the first GB10 optimizations. Each column below comes from a fresh process on the same Spark, with the same prompts, 8 slots and recent-window attention. These are single runs. The small decode differences do not establish a speedup.
+
+| Workload | First GB10 build | Current build | Change |
+|---|---:|---:|---:|
+| Cold prefill, 2,361 tokens | 2,062 tok/s | **2,249 tok/s** | +9.0% |
+| Cold prefill, 9,529 tokens | 2,304 tok/s | **2,435 tok/s** | +5.7% |
+| Cold prefill, 19,105 tokens | 2,383 tok/s | **2,520 tok/s** | +5.8% |
+| Edited prompt, 9,530 tokens, time to first token | 4,190 ms | **801 ms** | 80.9% lower |
+| Exact repeat, 9,529 tokens, time to first token | 85.17 ms | 85.66 ms | +0.49 ms |
+| Greedy code, 1 stream × 256 tokens | 41.81 tok/s | 41.68 tok/s | −0.3% |
+| Greedy code, 4 streams × 128 tokens, aggregate | 96.26 tok/s | 95.90 tok/s | −0.4% |
+
+The edited request reused 8,192 tokens. All four edit-and-undo cycles reproduced the same pair of responses, including the original cold response. The new build sums routed expert outputs in a fixed order. This changes floating-point rounding. The two builds produced different streamed text fingerprints on the 9,529-token and 19,105-token prompts. Short code and prose outputs matched across builds.
+
+After restarting the service, all tested greedy fingerprints matched the isolated run of the new build. The service measured 2,517 tok/s on the 19,105-token prompt, 781 ms to first token after the edit and 84 ms on the exact repeat.
+
+### First GB10 build
+
+The banner shows the first GB10 comparison. It used [patch 0002](patches/0002-tensorfold-gb10.patch) on TensorFold [2b3f6355](https://github.com/davidkinnes/TensorFold/commit/2b3f6355fca961f380ed31f7d34ddc76b35cccf0). The baseline used the same commit without that patch, with the same context, slot count and request sequence. Measured with `scripts/tensorfold_bench.py`.
 
 | Workload | Before | After | Change |
 |---|---:|---:|---:|
@@ -43,7 +63,7 @@ An isolated comparison with fresh processes also improved cold prefill by 6.0–
 
 ### TensorFold and vLLM
 
-Both backends ran the same workload: 256 completion tokens per stream over streaming SSE, measured with `scripts/parity_bench.py`. The TensorFold column is the build **without** the GB10 patch, so the current build is a few percent faster than shown here (see the table above). Single-stream greedy output matched the vLLM reference token for token.
+Both backends generated 256 completion tokens per stream over streaming SSE, measured with `scripts/parity_bench.py`. The TensorFold column uses the build **without** the GB10 patches. Single-stream greedy output matched the vLLM reference token for token in this comparison.
 
 #### Decode
 
@@ -81,26 +101,35 @@ TensorFold decodes faster at every concurrency tested and resumes a conversation
 
 ### GB10 optimizations
 
-The native build applies [a local patch](patches/0002-tensorfold-gb10.patch) to a temporary copy of TensorFold's
+The native build applies [patch 0002](patches/0002-tensorfold-gb10.patch) and [patch 0003](patches/0003-tensorfold-prefill.patch) to a temporary copy of TensorFold's
 `feat/mistral5` sources. It unpacks FP4 weights with register lookups during prefill and shared memory during
 decode. It skips attention and expert work when the draft model only needs to refresh its KV cache.
 An exact prompt match can restore the saved final hidden state and run the output head again with the new
 sampling settings. The existing snapshot threshold of 64 tokens still applies.
 
+The prefill kernel converts each accessible FP8 key and value to BF16 once per layer and chunk. Smaller matrix multiplication buckets reduce padding for partial chunks. Each slot retains one extra checkpoint at the last full chunk before the prompt ends. On a miss, the scheduler chooses the least recently used idle slot. Active streams get a decode round between 4,096-token chunks, so a long prompt can still pause them for the duration of a chunk. KV warmup also preserves the target hidden state when a chunk contains just one token.
+
+### Learned attention
+
+After rebuilding, start with `TENSORFOLD_LEARNED_DSA=1 ./start.sh` to let the target model rank all causal keys and select up to 2,048 positions per query. The draft model still uses the recent window. The experimental path needs about 8 GiB extra for index keys at 512K × 8 slots, plus scratch space. Scoring work grows quadratically with prompt length. Run `python3 scripts/tensorfold_bench.py --recall-only` on a fresh server in each mode to compare recall.
+
+In a single passphrase test, learned selection returned the correct answer at 440, 2,465 and 6,110 tokens. The default returned the correct answer at 440, a wrong answer at 2,465 and no final answer within 96 generated tokens at 6,110. At 6,110 tokens, server prefill took 4.53 seconds with learned selection and 2.53 seconds with the recent window. This small test does not establish 512K recall or parity with vLLM.
+
 ### Rebuild and benchmark
 
-To reproduce the before-and-after table, run each build on an idle GPU with the server stopped during compilation. The optional
-GPU check compares all 65,536 packed FP4 byte and scale combinations five times.
+To compare unpatched TensorFold with both patches enabled, run each build on an idle GPU with the server stopped during compilation. The optional GPU checks cover packed FP4 values and compare six learned selection cases against a CPU stable sort. The benchmark runs the longest prompt first to keep the shorter measurements cold.
 
 ```bash
 TENSORFOLD_GB10_PATCH=0 ./scripts/prepare-tensorfold.sh
 ./start.sh
 python3 scripts/tensorfold_bench.py > baseline.jsonl
 ./stop.sh
-TENSORFOLD_GB10_PATCH=1 TENSORFOLD_CHECK_FP4=1 ./scripts/prepare-tensorfold.sh
+TENSORFOLD_GB10_PATCH=1 TENSORFOLD_CHECK_FP4=1 TENSORFOLD_CHECK_DSA=1 ./scripts/prepare-tensorfold.sh
 ./start.sh
-python3 scripts/tensorfold_bench.py > tuned.jsonl
+python3 scripts/tensorfold_bench.py --check-edits > tuned.jsonl
 ```
+
+The combined build was verified on TensorFold [152b6032](https://github.com/davidkinnes/TensorFold/commit/152b6032a873569beff4ec23c98a9cece6e025c4), which includes [PR #1](https://github.com/davidkinnes/TensorFold/pull/1). The performance table above predates the tool-calling merge. The preparation script follows `feat/mistral5` and applies both local patches to a temporary copy.
 
 Existing installations need to rerun `scripts/prepare-tensorfold.sh` to rebuild. Set
 `TENSORFOLD_GB10_PATCH=0` for an unpatched branch or if a newer checkout has incompatible changes.
@@ -165,6 +194,18 @@ A shorter decode-only benchmark:
 
 ```bash
 python3 scripts/bench.py --url http://127.0.0.1:8888/v1 --streams 1,2,4
+```
+
+#### Native function calls
+
+Send OpenAI-style `tools` to `/v1/chat/completions` with `tool_choice` set to `auto` or `none`. Required and named choices return HTTP 400. When the model requests a function, the server returns `finish_reason: "tool_calls"` and the function name, call ID and JSON arguments. Streaming clients receive tool deltas once the complete set of calls has been validated.
+
+Your client decides whether to execute the function. To continue the conversation, append the assistant message with its `tool_calls`, then a `role: "tool"` message with the matching `tool_call_id` and result.
+
+The following check uses a simulated weather result and makes no external weather requests.
+
+```bash
+python3 scripts/check_tensorfold_tools.py --url http://127.0.0.1:8888/v1
 ```
 
 ### 4. Live Telemetry (`BACKEND=tensorfold`)
