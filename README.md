@@ -49,6 +49,7 @@ Measured on one DGX Spark (GB10 `sm_121`, driver `580.178.04`, CUDA 13.0, 123 Gi
 | Edited prompt, 9,530 tokens (8K cached) | 1,399.91 ms TTFT | **839.16 ms TTFT** (1,769.0 tok/s) | **−40.1% TTFT** |
 | Exact repeat, 9,529 tokens | 85.87 ms TTFT | **86.54 ms TTFT** | +0.8% |
 | Greedy code, 1 × 256 | 40.99 tok/s | **39.72 tok/s** | −3.1% |
+| Greedy code, 4 × 128, aggregate | 94.30 tok/s | **93.84 tok/s** | −0.5% |
 | Greedy code, 6 × 128, aggregate | 117.29 tok/s | **116.66 tok/s** | −0.5% |
 
 Long-context needle retrieval with learned DSA enabled (single pass per length, wall-clock throughput):
