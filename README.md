@@ -13,7 +13,7 @@
 
 Self-contained recipe for serving **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (Mistral 5 Nano Preview: 95.2B total / 6.7B active MoE, native MXFP4, 3-token MTP, 512K × 8 slots default / 1M max) on a **single NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory)** with your choice of two backends:
 
-1. **`BACKEND=tensorfold` (default; fastest ×1–×2 decode and cold start, slow prefill — see [Prefill](#prefill-prompt-processing)):** Native Zig + `sm_121` CUDA engine ([`davidkinnes/TensorFold`](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5)) with load-time FP8 linear quantization, fused register-resident GDP chain, fused LM-head argmax, adaptive **MTP-3 + batched `M=B` CUDA Graphs**, FP8 KV cache (**512K × 8 slots in ~76 GiB total RAM**), **~20 s cold start**, and upstream-TensorFold-shaped `/health`, `/v1/load` and `/metrics` telemetry (live decode and prefill tok/s).
+1. **`BACKEND=tensorfold` (default; fastest decode at ×1–×4, cold start and follow-up turns — see [Prefill](#prefill-prompt-processing)):** Native Zig + `sm_121` CUDA engine ([`davidkinnes/TensorFold`](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5)) with load-time FP8 linear quantization, fused register-resident GDP chain, fused LM-head argmax, adaptive **MTP-3 + batched `M=B` CUDA Graphs** (greedy and sampled), batched tensor-core prefill with a prompt prefix cache, FP8 KV cache (**512K × 8 slots in ~78 GiB total RAM**), **~20 s cold start**, and upstream-TensorFold-shaped `/health`, `/v1/load` and `/metrics` telemetry (live decode and prefill tok/s).
 2. **`BACKEND=vllm`:** Mistral's official vLLM fork with our 1-line `sm_121` Humming MXFP4 patch (Docker, tool calling, `/v1/responses`).
 
 > Inspired by [Mia's AI Lab](https://mia-ai.net/) DGX Spark recipes.
@@ -38,36 +38,36 @@ Measured on **1× NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver 
 
 | Concurrency | TensorFold aggregate | TensorFold per stream | TensorFold TTFT | vLLM aggregate | vLLM per stream | vLLM TTFT |
 |---:|---:|---:|---:|---:|---:|---:|
-| **×1** | **24.1 tok/s** | 24.7 tok/s | **311 ms** | 20.4 tok/s | 21.2 tok/s | 518 ms |
-| **×2** | **41.9 tok/s** | 21.9 tok/s | **575 ms** | 40.5 tok/s | 21.6 tok/s | 659 ms |
-| **×4** | 58.4 tok/s | 15.5 tok/s | 1,115 ms | **66.7 tok/s** | 18.4 tok/s | 1,081 ms |
+| **×1** | **37.3 tok/s** | 38.3 tok/s | **204 ms** | 20.4 tok/s | 21.2 tok/s | 518 ms |
+| **×2** | **56.8 tok/s** | 29.3 tok/s | **321 ms** | 40.5 tok/s | 21.6 tok/s | 659 ms |
+| **×4** | **85.2 tok/s** | 22.4 tok/s | **614 ms** | 66.7 tok/s | 18.4 tok/s | 1,081 ms |
 
 ### Decode Throughput — Sampled Prose (`temperature=1.0`, `min_p=0.005`)
 
 | Concurrency | TensorFold aggregate | TensorFold per stream | TensorFold TTFT | vLLM aggregate | vLLM per stream | vLLM TTFT |
 |---:|---:|---:|---:|---:|---:|---:|
-| **×1** | **24.0 tok/s** | 24.7 tok/s | **318 ms** | 13.6 tok/s | 17.4 tok/s | 4,213 ms |
-| **×2** | **41.8 tok/s** | 21.9 tok/s | **593 ms** | 33.9 tok/s | 18.0 tok/s | 668 ms |
-| **×4** | 58.4 tok/s | 15.6 tok/s | 1,153 ms | **59.4 tok/s** | 16.3 tok/s | 1,055 ms |
+| **×1** | **34.3 tok/s** | 35.3 tok/s | **236 ms** | 13.6 tok/s | 17.4 tok/s | 4,213 ms |
+| **×2** | **57.0 tok/s** | 29.5 tok/s | **350 ms** | 33.9 tok/s | 18.0 tok/s | 668 ms |
+| **×4** | **86.4 tok/s** | 22.8 tok/s | **674 ms** | 59.4 tok/s | 16.3 tok/s | 1,055 ms |
 
 ### Decode Throughput — Greedy Code (`temperature=0`)
 
 | Concurrency | TensorFold aggregate | TensorFold per stream | TensorFold TTFT | vLLM aggregate | vLLM per stream | vLLM TTFT |
 |---:|---:|---:|---:|---:|---:|---:|
-| **×1** | **30.7 tok/s** | 31.8 tok/s | **340 ms** | 23.6 tok/s | 24.6 tok/s | 446 ms |
-| **×2** | **45.5 tok/s** | 23.9 tok/s | **571 ms** | 43.2 tok/s | 22.9 tok/s | 684 ms |
-| **×4** | 71.3 tok/s | 19.2 tok/s | 1,111 ms | **74.0 tok/s** | 21.5 tok/s | 1,040 ms |
+| **×1** | **39.2 tok/s** | 40.3 tok/s | **202 ms** | 23.6 tok/s | 24.6 tok/s | 446 ms |
+| **×2** | **61.6 tok/s** | 31.9 tok/s | **320 ms** | 43.2 tok/s | 22.9 tok/s | 684 ms |
+| **×4** | **97.6 tok/s** | 25.8 tok/s | **615 ms** | 74.0 tok/s | 21.5 tok/s | 1,040 ms |
 
 ### Prefill (Prompt Processing)
 
 | Prompt | TensorFold prefill | TensorFold TTFT | vLLM prefill | vLLM TTFT |
 |---|---:|---:|---:|---:|
-| **Cold 2K** (2,361 tok) | 110.5 tok/s | 21.4 s | **1,774.8 tok/s** | **1.3 s** |
-| **Cold 8K** (9,529 tok) | 104.7 tok/s | 91.0 s | **2,689.1 tok/s** | **3.5 s** |
-| **8K, turn 2** (9,554 tok, prefix already seen) | 104.7 tok/s | 91.3 s | **11,060.3 tok/s** | **0.9 s** |
-| **Cold 16K** (19,105 tok) | 104.1 tok/s | 183.6 s | **4,084.9 tok/s** | **4.7 s** |
+| **Cold 2K** (2,361 tok) | 1,755.2 tok/s | 1.3 s | **1,774.8 tok/s** | 1.3 s |
+| **Cold 8K** (9,529 tok) | 2,112.2 tok/s | 4.5 s | **2,689.1 tok/s** | **3.5 s** |
+| **8K, turn 2** (9,554 tok, prefix already seen) | **35,712.8 tok/s** | **0.27 s** | 11,060.3 tok/s | 0.9 s |
+| **Cold 16K** (19,105 tok) | 2,217.5 tok/s | 8.6 s | **4,084.9 tok/s** | **4.7 s** |
 
-> **Pick the backend by prompt length.** The TensorFold backend decodes faster at ×1–×2 and starts in ~20 s, but this build prefills one token at a time (~105 tok/s) and keeps no prompt prefix between requests, so long prompts and multi-turn agent sessions are far faster on `BACKEND=vllm`. Batched prefill and prefix reuse for TensorFold are in progress and not yet in the branch.
+> **Which backend.** The TensorFold backend decodes faster at ×1–×4, starts in ~20 s, and resumes a conversation whose prefix it has already seen in a fraction of a second (prompt prefix cache). Cold prompts are processed in batched chunks at ~1.8–2.2K tok/s: level with vLLM at 2K tokens, about half its rate at 16K. For workloads dominated by very long first-time prompts, `BACKEND=vllm` is still the quicker choice.
 
 Reproduce:
 
@@ -81,7 +81,7 @@ python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1 --skip-prefill
 | Metric | TensorFold (`BACKEND=tensorfold`) | vLLM (`BACKEND=vllm`) |
 |---|---:|---:|
 | **Cold startup** | **~20 s** | ~3 min (first boot ~5–6 min) |
-| **System RAM used** | **76 GiB** (`46 GiB` free) | 108 GiB (`13 GiB` free) |
+| **System RAM used** | **78 GiB** (`44 GiB` free) | 108 GiB (`13 GiB` free) |
 | **Telemetry** | `/v1/models` (`owned_by: tensorfold`), `/health` (live decode + prefill tok/s), `/v1/load`, `/metrics` — see [Live Telemetry](#4-live-telemetry-backendtensorfold) | `/v1/models`, `/metrics` |
 
 ---
@@ -153,7 +153,7 @@ The server reports decode and prefill throughput the way upstream TensorFold (`t
 
 ```bash
 curl -s http://127.0.0.1:8888/health | python3 -c 'import json,sys; print(json.load(sys.stdin)["live"])'
-# {'connections': 1, 'waiting': 0, 'decode_tokens_per_second': 24.5, 'prefill_tokens_per_second': 0.0}
+# {'connections': 1, 'waiting': 0, 'decode_tokens_per_second': 38.5, 'prefill_tokens_per_second': 0.0}
 ```
 
 Average rates over any interval come from differencing two `/metrics` scrapes:
