@@ -13,14 +13,18 @@
 
 Serve [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, `sm_121`). The model has 95.2B parameters, with 6.7B active per token. Both backends use native MXFP4 experts, three-token speculative decoding and a default context of 524,288 tokens across eight slots.
 
-- **TensorFold** is the default. The [native Zig and CUDA engine](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5) starts in about 20 seconds once built and uses about 78 GiB of system RAM. Choose it for interactive generation and repeated prompts.
-- **vLLM** runs Mistral's fork in Docker with a [GB10 patch for Humming](patches/0001-sm12x-mxfp4-routed-experts.patch). Choose it for tool calling, `/v1/responses` or [long first-time prompts](#prefill-prompt-processing).
+- **TensorFold** is the default: a [native Zig and CUDA engine](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5) with the fastest decode, startup and follow-up turns. Choose it for interactive generation and repeated prompts.
+- **vLLM** runs Mistral's fork in Docker with a [GB10 patch for Humming](patches/0001-sm12x-mxfp4-routed-experts.patch). Choose it for tool calling, `/v1/responses` or [long first-time prompts](#prefill).
 
-[Quick start](#quick-start) · [Rebuild and benchmark](#rebuild-and-benchmark) · [Live telemetry](#4-live-telemetry-backendtensorfold)
+[Quick start](#quick-start) · [Performance](#performance) · [Rebuild and benchmark](#rebuild-and-benchmark) · [Live telemetry](#4-live-telemetry-backendtensorfold)
 
-## TensorFold performance on GB10
+## Performance
 
-The banner shows the live results below. We tested the same model on one Spark before and after applying the patch to TensorFold [2b3f6355](https://github.com/davidkinnes/TensorFold/commit/2b3f6355fca961f380ed31f7d34ddc76b35cccf0), with the same context, slot count and request sequence.
+All figures are from one NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver `580.178.04`, CUDA `13.0`, 123 GiB usable RAM) serving a 524,288-token context across 8 slots. Throughput is in tokens per second.
+
+### Current TensorFold build
+
+These are the figures in the banner. The default build applies the [GB10 patch](#gb10-optimizations) to TensorFold [2b3f6355](https://github.com/davidkinnes/TensorFold/commit/2b3f6355fca961f380ed31f7d34ddc76b35cccf0); "Before" is the same commit without the patch, with the same context, slot count and request sequence. Measured with `scripts/tensorfold_bench.py`.
 
 | Workload | Before | After | Change |
 |---|---:|---:|---:|
@@ -37,6 +41,44 @@ Single-stream decode starts after the first token. Four-stream throughput includ
 
 An isolated comparison with fresh processes also improved cold prefill by 6.0–6.8% and single-stream code decode by 2.6%. Greedy output fingerprints matched before and after the patch within each comparison. Two long prompts produced different greedy outputs between the live and isolated environments on both builds. The benchmark hashes streamed text fragments, so it cannot establish bitwise equality of logits.
 
+### TensorFold and vLLM
+
+Both backends ran the same workload: 256 completion tokens per stream over streaming SSE, measured with `scripts/parity_bench.py`. The TensorFold column is the build **without** the GB10 patch, so the current build is a few percent faster than shown here (see the table above). Single-stream greedy output matched the vLLM reference token for token.
+
+#### Decode
+
+Aggregate throughput across all streams, and time to first token (TTFT). Sampled runs use `temperature=1.0`, `min_p=0.005`; greedy runs use `temperature=0`.
+
+| Workload | Streams | TensorFold | TensorFold TTFT | vLLM | vLLM TTFT |
+|---|---:|---:|---:|---:|---:|
+| Sampled code | 1 | **37.3 tok/s** | **204 ms** | 20.4 tok/s | 518 ms |
+| | 2 | **56.8 tok/s** | **321 ms** | 40.5 tok/s | 659 ms |
+| | 4 | **85.2 tok/s** | **614 ms** | 66.7 tok/s | 1,081 ms |
+| Sampled prose | 1 | **34.3 tok/s** | **236 ms** | 13.6 tok/s | 4,213 ms |
+| | 2 | **57.0 tok/s** | **350 ms** | 33.9 tok/s | 668 ms |
+| | 4 | **86.4 tok/s** | **674 ms** | 59.4 tok/s | 1,055 ms |
+| Greedy code | 1 | **39.2 tok/s** | **202 ms** | 23.6 tok/s | 446 ms |
+| | 2 | **61.6 tok/s** | **320 ms** | 43.2 tok/s | 684 ms |
+| | 4 | **97.6 tok/s** | **615 ms** | 74.0 tok/s | 1,040 ms |
+
+#### Prefill
+
+| Prompt | TensorFold | TensorFold TTFT | vLLM | vLLM TTFT |
+|---|---:|---:|---:|---:|
+| Cold, 2,361 tokens | 1,755 tok/s | 1.3 s | **1,775 tok/s** | 1.3 s |
+| Cold, 9,529 tokens | 2,112 tok/s | 4.5 s | **2,689 tok/s** | **3.5 s** |
+| Cold, 19,105 tokens | 2,218 tok/s | 8.6 s | **4,085 tok/s** | **4.7 s** |
+| Follow-up turn, 9,554 tokens with the prefix already seen | **35,713 tok/s** | **0.27 s** | 11,060 tok/s | 0.9 s |
+
+TensorFold decodes faster at every concurrency tested and resumes a conversation it has already seen in a fraction of a second. vLLM processes long first-time prompts faster, and the gap grows with prompt length.
+
+#### Startup and footprint
+
+| Metric | TensorFold | vLLM |
+|---|---:|---:|
+| Cold startup | **about 20 s** | about 3 min (5–6 min on first launch) |
+| System RAM used | **78 GiB** (44 GiB free) | 108 GiB (13 GiB free) |
+
 ### GB10 optimizations
 
 The native build applies [a local patch](patches/0002-tensorfold-gb10.patch) to a temporary copy of TensorFold's
@@ -47,7 +89,7 @@ sampling settings. The existing snapshot threshold of 64 tokens still applies.
 
 ### Rebuild and benchmark
 
-To reproduce, run each build on an idle GPU with the server stopped during compilation. The optional
+To reproduce the before-and-after table, run each build on an idle GPU with the server stopped during compilation. The optional
 GPU check compares all 65,536 packed FP4 byte and scale combinations five times.
 
 ```bash
@@ -63,61 +105,12 @@ python3 scripts/tensorfold_bench.py > tuned.jsonl
 Existing installations need to rerun `scripts/prepare-tensorfold.sh` to rebuild. Set
 `TENSORFOLD_GB10_PATCH=0` for an unpatched branch or if a newer checkout has incompatible changes.
 
-## Original TensorFold and vLLM comparison
-
-These earlier benchmarks used unpatched TensorFold and a different workload. The tables below retain the original sampled results and 256-token comparisons for both backends.
-
-Measured on **1× NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver `580.178.04`, CUDA `13.0`, `123 GiB` usable RAM)** — `524,288` context × `8` slots, 256 completion tokens per stream (streaming SSE), with `scripts/parity_bench.py`. TensorFold is [`davidkinnes/TensorFold@feat/mistral5`](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5) without the GB10 patch. The original single-stream greedy output matched the vLLM reference token for token.
-
-### Decode Throughput — Sampled Code (`temperature=1.0`, `min_p=0.005`)
-
-| Concurrency | TensorFold aggregate | TensorFold per stream | TensorFold TTFT | vLLM aggregate | vLLM per stream | vLLM TTFT |
-|---:|---:|---:|---:|---:|---:|---:|
-| **×1** | **37.3 tok/s** | 38.3 tok/s | **204 ms** | 20.4 tok/s | 21.2 tok/s | 518 ms |
-| **×2** | **56.8 tok/s** | 29.3 tok/s | **321 ms** | 40.5 tok/s | 21.6 tok/s | 659 ms |
-| **×4** | **85.2 tok/s** | 22.4 tok/s | **614 ms** | 66.7 tok/s | 18.4 tok/s | 1,081 ms |
-
-### Decode Throughput — Sampled Prose (`temperature=1.0`, `min_p=0.005`)
-
-| Concurrency | TensorFold aggregate | TensorFold per stream | TensorFold TTFT | vLLM aggregate | vLLM per stream | vLLM TTFT |
-|---:|---:|---:|---:|---:|---:|---:|
-| **×1** | **34.3 tok/s** | 35.3 tok/s | **236 ms** | 13.6 tok/s | 17.4 tok/s | 4,213 ms |
-| **×2** | **57.0 tok/s** | 29.5 tok/s | **350 ms** | 33.9 tok/s | 18.0 tok/s | 668 ms |
-| **×4** | **86.4 tok/s** | 22.8 tok/s | **674 ms** | 59.4 tok/s | 16.3 tok/s | 1,055 ms |
-
-### Decode Throughput — Greedy Code (`temperature=0`)
-
-| Concurrency | TensorFold aggregate | TensorFold per stream | TensorFold TTFT | vLLM aggregate | vLLM per stream | vLLM TTFT |
-|---:|---:|---:|---:|---:|---:|---:|
-| **×1** | **39.2 tok/s** | 40.3 tok/s | **202 ms** | 23.6 tok/s | 24.6 tok/s | 446 ms |
-| **×2** | **61.6 tok/s** | 31.9 tok/s | **320 ms** | 43.2 tok/s | 22.9 tok/s | 684 ms |
-| **×4** | **97.6 tok/s** | 25.8 tok/s | **615 ms** | 74.0 tok/s | 21.5 tok/s | 1,040 ms |
-
-### Prefill (Prompt Processing)
-
-| Prompt | TensorFold prefill | TensorFold TTFT | vLLM prefill | vLLM TTFT |
-|---|---:|---:|---:|---:|
-| **Cold 2K** (2,361 tok) | 1,755.2 tok/s | 1.3 s | **1,774.8 tok/s** | 1.3 s |
-| **Cold 8K** (9,529 tok) | 2,112.2 tok/s | 4.5 s | **2,689.1 tok/s** | **3.5 s** |
-| **8K, turn 2** (9,554 tok, prefix already seen) | **35,712.8 tok/s** | **0.27 s** | 11,060.3 tok/s | 0.9 s |
-| **Cold 16K** (19,105 tok) | 2,217.5 tok/s | 8.6 s | **4,084.9 tok/s** | **4.7 s** |
-
-> **Which backend.** The TensorFold backend decodes faster at ×1–×4, starts in ~20 s, and resumes a conversation whose prefix it has already seen in a fraction of a second (prompt prefix cache). Cold prompts are processed in batched chunks at ~1.8–2.2K tok/s: level with vLLM at 2K tokens, about half its rate at 16K. For workloads dominated by very long first-time prompts, `BACKEND=vllm` is still the quicker choice.
-
-Reproduce:
+To reproduce the backend comparison, run this against either backend:
 
 ```bash
-python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1          # decode ×1/×2/×4 + prefill
+python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1          # decode at 1, 2 and 4 streams, then prefill
 python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1 --skip-prefill
 ```
-
-### Startup & Footprint (`524,288` Context × `8` Slots)
-
-| Metric | TensorFold (`BACKEND=tensorfold`) | vLLM (`BACKEND=vllm`) |
-|---|---:|---:|
-| **Cold startup** | **~20 s** | ~3 min (first boot ~5–6 min) |
-| **System RAM used** | **78 GiB** (`44 GiB` free) | 108 GiB (`13 GiB` free) |
-| **Telemetry** | `/v1/models` (`owned_by: tensorfold`), `/health` (live decode + prefill tok/s), `/v1/load`, `/metrics` — see [Live Telemetry](#4-live-telemetry-backendtensorfold) | `/v1/models`, `/metrics` |
 
 ---
 
@@ -141,7 +134,7 @@ cp .env.sample .env   # optional: customize PORT, CONTEXT, MODEL_DIR, API_KEY
 
 On first launch, `./start.sh` runs [the TensorFold build script](scripts/prepare-tensorfold.sh) and downloads the weights if needed. Set `MODEL_DIR` in `.env` to reuse an existing checkpoint. For an existing TensorFold installation, [rebuild](#rebuild-and-benchmark) to pick up the GB10 optimizations.
 
-For the Docker backend, set `BACKEND=vllm` in `.env`. The first launch builds the patched image and caches FlashInfer kernels. Allow about 5–6 minutes for that launch and about 3 minutes for subsequent starts.
+For the Docker backend, set `BACKEND=vllm` in `.env`. The first launch builds the patched image and caches FlashInfer kernels, so it takes longer than later starts ([startup times](#startup-and-footprint)).
 
 ### 2. Stop, Restart & Status
 
