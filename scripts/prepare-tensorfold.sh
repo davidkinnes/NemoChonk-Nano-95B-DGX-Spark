@@ -46,8 +46,9 @@ if [[ "${TENSORFOLD_GB10_PATCH:-1}" == 1 ]]; then
   (cd "$stage" && git apply -) < patches/0003-tensorfold-prefill.patch
   (cd "$stage" && git apply -) < patches/0005-tensorfold-dsa-tc.patch
   if [[ "$MODEL_VARIANT" == nvfp4 ]]; then
-    log "Applying NVFP4 expert support for target and MTP layers"
+    log "Applying NVFP4 expert support and native SM121a FP4 Tensor Core prefill"
     (cd "$stage" && git apply -) < patches/0004-tensorfold-nvfp4.patch
+    (cd "$stage" && git apply -) < patches/0006-tensorfold-nvfp4-tc.patch
   fi
   if [[ "${TENSORFOLD_CHECK_DSA:-0}" == 1 ]]; then
     "$NVCC" -arch=sm_121 -O3 -I"$TF_DIR/zig/kernels/cuda" scripts/check_tensorfold_index.cu -o "$stage/check-index"
@@ -64,8 +65,12 @@ if [[ "${TENSORFOLD_GB10_PATCH:-1}" == 1 ]]; then
 fi
 
 mkdir -p "$TF_BIN_DIR"
+NVCC_ARCH=(-arch=sm_121)
+if [[ "$MODEL_VARIANT" == nvfp4 && "${TENSORFOLD_GB10_PATCH:-1}" == 1 ]]; then
+  NVCC_ARCH=(-gencode=arch=compute_121a,code=sm_121a)
+fi
 log "Compiling Mistral 5 sm_121 CUDA kernels (mistral5_ops.cubin)"
-"$NVCC" -arch=sm_121 --cubin -O3 \
+"$NVCC" "${NVCC_ARCH[@]}" --cubin -O3 \
   "$TF_DIR/zig/kernels/cuda/mistral5_ops.cu" \
   -o "$stage/mistral5_ops.cubin"
 

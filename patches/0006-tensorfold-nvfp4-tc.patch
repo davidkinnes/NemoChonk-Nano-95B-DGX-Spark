@@ -1,0 +1,612 @@
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index d3d464b..d067b1a 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -628,4 +628,410 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+     }
+ }
+ 
+-}  // extern "C"
++
++__device__ __forceinline__ uint8_t ml5_cvt_f32x2_e2m1x2(float a, float b) {
++  uint16_t out;
++  asm volatile(
++      "{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, %2, %1; mov.b16 %0, {tmp, tmp}; }\n"
++      : "=h"(out) : "f"(a), "f"(b));
++  return (uint8_t)(out & 0xff);
++}
++
++// Pre-quantize BF16 [rows, K] -> packed NVFP4 e2m1 [rows, K/2] + ue4m3 block scales [rows, K/16].
++// Grid = rows, block = 64 (each thread handles 16-element blocks strided by 64).
++__global__ void tf_ml5_quant_bf16_to_nvfp4(
++    const __nv_bfloat16* __restrict__ src,
++    uint8_t* __restrict__ dst_codes,
++    uint8_t* __restrict__ dst_scales,
++    int rows, int K) {
++  const int r = blockIdx.x;
++  if (r >= rows) return;
++  const int n_blk16 = K >> 4;
++  for (int blk = threadIdx.x; blk < n_blk16; blk += blockDim.x) {
++    const __nv_bfloat16* p = src + (int64_t)r * K + blk * 16;
++    const uint4 r0 = __ldg(reinterpret_cast<const uint4*>(p));
++    const uint4 r1 = __ldg(reinterpret_cast<const uint4*>(p + 8));
++    const __nv_bfloat16* b0 = reinterpret_cast<const __nv_bfloat16*>(&r0);
++    const __nv_bfloat16* b1 = reinterpret_cast<const __nv_bfloat16*>(&r1);
++    float v[16];
++    float amax = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      v[i] = float(b0[i]);
++      v[i + 8] = float(b1[i]);
++      amax = fmaxf(amax, fmaxf(fabsf(v[i]), fabsf(v[i + 8])));
++    }
++    uint8_t* out8 = dst_codes + (int64_t)r * (K >> 1) + blk * 8;
++    float raw_sc = amax * (1.0f / 6.0f);
++    if (raw_sc < 1e-6f) {
++      *reinterpret_cast<uint2*>(out8) = make_uint2(0, 0);
++      dst_scales[(int64_t)r * n_blk16 + blk] = 0;
++      continue;
++    }
++    __nv_fp8_e4m3 sf(raw_sc);
++    if (sf.__x == 0) sf.__x = 1;
++    const float inv_sc = 1.0f / float(sf);
++    uint8_t q[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      q[i] = ml5_cvt_f32x2_e2m1x2(v[2 * i] * inv_sc, v[2 * i + 1] * inv_sc);
++    }
++    *reinterpret_cast<uint2*>(out8) = *reinterpret_cast<const uint2*>(q);
++    dst_scales[(int64_t)r * n_blk16 + blk] = sf.__x;
++  }
++}
++
++// Native SM121a Blackwell NVFP4 Tensor Core MoE W1 + fused Clamped ReLU^2 -> NVFP4 epilogue.
++// BM=128, BN=64, BK=64, 512 threads (4x4 warps). Reads pre-quantized X_fp4 + paired-scale NVFP4 W1
++// and writes 4-bit inter_fp4 + ue4m3 inter_sf directly from registers via 4-lane warp reduction.
++__global__ void __launch_bounds__(512) tf_ml5_nvfp4_moe_w1_fp4tc(
++    const uint8_t* __restrict__ X_codes,
++    const uint8_t* __restrict__ X_scales,
++    const uint8_t* __restrict__ w1_codes,
++    const uint8_t* __restrict__ w1_scales,
++    const float* __restrict__ global_scales,
++    const int32_t* __restrict__ sorted_tok,
++    const int32_t* __restrict__ sorted_slot,
++    const int32_t* __restrict__ tile_expert,
++    const int32_t* __restrict__ tile_start,
++    const int32_t* __restrict__ tile_cnt,
++    const int32_t* __restrict__ d_num_tiles,
++    uint8_t* __restrict__ inter_codes,
++    uint8_t* __restrict__ inter_scales,
++    int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
++  const int tile_id = blockIdx.y;
++  if (tile_id >= d_num_tiles[0]) return;
++  const int n_block = blockIdx.x * 64;
++  if (n_block >= N) return;
++
++  const int e = tile_expert[tile_id];
++  const int start = tile_start[tile_id];
++  const int cnt = tile_cnt[tile_id];
++  const float g_scale = __ldg(global_scales + e);
++
++  const int tid = threadIdx.x;
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  const int wm = warp >> 2;
++  const int wn = warp & 3;
++  const int gid = lane >> 2;
++  const int tid4 = lane & 3;
++
++  __shared__ uint8_t sA[128][32];
++  __shared__ uint8_t sSFA[128][4];
++  __shared__ uint8_t sB[64][32];
++  __shared__ uint8_t sSFB[64][4];
++  __shared__ int32_t sTok[128];
++  __shared__ int32_t sRoute[128];
++
++  if (tid < 128) {
++    if (tid < cnt) {
++      int tok = sorted_tok[start + tid];
++      sTok[tid] = tok;
++      sRoute[tid] = tok * topk + sorted_slot[start + tid];
++    } else {
++      sTok[tid] = -1;
++      sRoute[tid] = -1;
++    }
++  }
++  __syncthreads();
++
++  float acc[2][2][4];
++#pragma unroll
++  for (int m = 0; m < 2; ++m)
++#pragma unroll
++    for (int n = 0; n < 2; ++n)
++      acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
++
++  const int n_blk16 = K >> 4;
++  const int n_blk32 = K >> 5;
++  const int64_t e_base_c = (int64_t)e * N * (K >> 1) + (int64_t)n_block * (K >> 1);
++  const int64_t e_base_s = (int64_t)e * N * n_blk32 + (int64_t)n_block * n_blk32;
++
++  for (int k0 = 0; k0 < K; k0 += 64) {
++    {
++      const int mr = tid >> 2;
++      const int w8 = (tid & 3) * 8;
++      const int tok = sTok[mr];
++      if (tok >= 0) {
++        *reinterpret_cast<uint2*>(&sA[mr][w8]) =
++            __ldg(reinterpret_cast<const uint2*>(X_codes + (int64_t)tok * (K >> 1) + (k0 >> 1) + w8));
++        if (w8 == 0)
++          *reinterpret_cast<uint32_t*>(&sSFA[mr][0]) =
++              __ldg(reinterpret_cast<const uint32_t*>(X_scales + (int64_t)tok * n_blk16 + (k0 >> 4)));
++      } else {
++        *reinterpret_cast<uint2*>(&sA[mr][w8]) = make_uint2(0, 0);
++        if (w8 == 0) *reinterpret_cast<uint32_t*>(&sSFA[mr][0]) = 0;
++      }
++    }
++    {
++      const int nr = tid >> 3;
++      const int w4 = (tid & 7) * 4;
++      if (n_block + nr < N) {
++        *reinterpret_cast<uint32_t*>(&sB[nr][w4]) =
++            __ldg(reinterpret_cast<const uint32_t*>(w1_codes + e_base_c + (int64_t)nr * (K >> 1) + (k0 >> 1) + w4));
++        if (w4 == 0) {
++          const int blk32 = k0 >> 5;
++          uint8_t s0 = __ldg(w1_scales + e_base_s + (int64_t)nr * n_blk32 + blk32);
++          uint8_t s1 = __ldg(w1_scales + e_base_s + (int64_t)nr * n_blk32 + blk32 + 1);
++          sSFB[nr][0] = s0; sSFB[nr][1] = s0;
++          sSFB[nr][2] = s1; sSFB[nr][3] = s1;
++        }
++      } else {
++        *reinterpret_cast<uint32_t*>(&sB[nr][w4]) = 0;
++        if (w4 == 0) *reinterpret_cast<uint32_t*>(&sSFB[nr][0]) = 0;
++      }
++    }
++    __syncthreads();
++
++#pragma unroll
++    for (int m = 0; m < 2; ++m) {
++      const int r0 = wm * 32 + m * 16 + gid;
++      const int r1 = r0 + 8;
++      uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[r0][tid4 * 4]);
++      uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[r1][tid4 * 4]);
++      uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[r0][16 + tid4 * 4]);
++      uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[r1][16 + tid4 * 4]);
++      uint32_t sfa = (tid4 == 0) ? *reinterpret_cast<const uint32_t*>(&sSFA[r0][0])
++                   : (tid4 == 1) ? *reinterpret_cast<const uint32_t*>(&sSFA[r1][0]) : 0u;
++#pragma unroll
++      for (int n = 0; n < 2; ++n) {
++        const int c0 = wn * 16 + n * 8 + gid;
++        uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sB[c0][tid4 * 4]);
++        uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sB[c0][16 + tid4 * 4]);
++        uint32_t sfb = (tid4 == 0) ? *reinterpret_cast<const uint32_t*>(&sSFB[c0][0]) : 0u;
++        asm volatile(
++            "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
++            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11, %12}, {%13}, {%14, %15};\n"
++            : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
++            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
++              "r"(sfa), "n"(0), "n"(0), "r"(sfb), "n"(0), "n"(0));
++      }
++    }
++    __syncthreads();
++  }
++
++  // Fused Clamped ReLU^2 + 16-col NVFP4 quantization directly across the 4 lanes (tid4 = 0..3).
++  auto act = [clamp_scale, inv_clamp_scale](float v) -> float {
++    float c = clamp_scale * tanhf(v * inv_clamp_scale);
++    float r = c > 0.0f ? c : 0.0f;
++    return r * r;
++  };
++  const int blk16_col = (n_block + wn * 16) >> 4;
++  const int out_n_blk16 = N >> 4;
++  if (n_block + wn * 16 >= N) return;
++
++#pragma unroll
++  for (int m = 0; m < 2; ++m) {
++    const int mr0 = wm * 32 + m * 16 + gid;
++    const int mr1 = mr0 + 8;
++    const int rt0 = sRoute[mr0];
++    const int rt1 = sRoute[mr1];
++    // Row 0 (gid): 4 values per lane x 4 lanes = 16 consecutive N-cols
++    {
++      float v0 = act(acc[m][0][0] * g_scale);
++      float v1 = act(acc[m][0][1] * g_scale);
++      float v2 = act(acc[m][1][0] * g_scale);
++      float v3 = act(acc[m][1][1] * g_scale);
++      float amax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
++      amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
++      amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
++      if (rt0 >= 0) {
++        float raw_sc = amax * (1.0f / 6.0f);
++        uint8_t sf_x = 0, b_lo = 0, b_hi = 0;
++        if (raw_sc >= 1e-6f) {
++          __nv_fp8_e4m3 sf(raw_sc);
++          if (sf.__x == 0) sf.__x = 1;
++          sf_x = sf.__x;
++          float inv_sc = 1.0f / float(sf);
++          b_lo = ml5_cvt_f32x2_e2m1x2(v0 * inv_sc, v1 * inv_sc);
++          b_hi = ml5_cvt_f32x2_e2m1x2(v2 * inv_sc, v3 * inv_sc);
++        }
++        int64_t c_off = (int64_t)rt0 * (N >> 1) + blk16_col * 8;
++        inter_codes[c_off + tid4] = b_lo;
++        inter_codes[c_off + 4 + tid4] = b_hi;
++        if (tid4 == 0) inter_scales[(int64_t)rt0 * out_n_blk16 + blk16_col] = sf_x;
++      }
++    }
++    // Row 1 (gid + 8)
++    {
++      float v0 = act(acc[m][0][2] * g_scale);
++      float v1 = act(acc[m][0][3] * g_scale);
++      float v2 = act(acc[m][1][2] * g_scale);
++      float v3 = act(acc[m][1][3] * g_scale);
++      float amax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
++      amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
++      amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
++      if (rt1 >= 0) {
++        float raw_sc = amax * (1.0f / 6.0f);
++        uint8_t sf_x = 0, b_lo = 0, b_hi = 0;
++        if (raw_sc >= 1e-6f) {
++          __nv_fp8_e4m3 sf(raw_sc);
++          if (sf.__x == 0) sf.__x = 1;
++          sf_x = sf.__x;
++          float inv_sc = 1.0f / float(sf);
++          b_lo = ml5_cvt_f32x2_e2m1x2(v0 * inv_sc, v1 * inv_sc);
++          b_hi = ml5_cvt_f32x2_e2m1x2(v2 * inv_sc, v3 * inv_sc);
++        }
++        int64_t c_off = (int64_t)rt1 * (N >> 1) + blk16_col * 8;
++        inter_codes[c_off + tid4] = b_lo;
++        inter_codes[c_off + 4 + tid4] = b_hi;
++        if (tid4 == 0) inter_scales[(int64_t)rt1 * out_n_blk16 + blk16_col] = sf_x;
++      }
++    }
++  }
++}
++
++// Native SM121a Blackwell NVFP4 Tensor Core MoE W2 + weighted per-route partials.
++__global__ void __launch_bounds__(512) tf_ml5_nvfp4_moe_w2_fp4tc(
++    const uint8_t* __restrict__ inter_codes,
++    const uint8_t* __restrict__ inter_scales,
++    const uint8_t* __restrict__ w2_codes,
++    const uint8_t* __restrict__ w2_scales,
++    const float* __restrict__ global_scales,
++    const int32_t* __restrict__ sorted_tok,
++    const int32_t* __restrict__ sorted_slot,
++    const int32_t* __restrict__ tile_expert,
++    const int32_t* __restrict__ tile_start,
++    const int32_t* __restrict__ tile_cnt,
++    const int32_t* __restrict__ d_num_tiles,
++    const float* __restrict__ top_weights,
++    float* __restrict__ out_f32,
++    int topk, int N, int K) {
++  const int tile_id = blockIdx.y;
++  if (tile_id >= d_num_tiles[0]) return;
++  const int n_block = blockIdx.x * 64;
++  if (n_block >= N) return;
++
++  const int e = tile_expert[tile_id];
++  const int start = tile_start[tile_id];
++  const int cnt = tile_cnt[tile_id];
++  const float g_scale = __ldg(global_scales + e);
++
++  const int tid = threadIdx.x;
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  const int wm = warp >> 2;
++  const int wn = warp & 3;
++  const int gid = lane >> 2;
++  const int tid4 = lane & 3;
++
++  __shared__ uint8_t sA[128][32];
++  __shared__ uint8_t sSFA[128][4];
++  __shared__ uint8_t sB[64][32];
++  __shared__ uint8_t sSFB[64][4];
++  __shared__ int32_t sRoute[128];
++  __shared__ float sWt[128];
++
++  if (tid < 128) {
++    if (tid < cnt) {
++      int rt = sorted_tok[start + tid] * topk + sorted_slot[start + tid];
++      sRoute[tid] = rt;
++      sWt[tid] = top_weights[rt] * g_scale;
++    } else {
++      sRoute[tid] = -1;
++      sWt[tid] = 0.0f;
++    }
++  }
++  __syncthreads();
++
++  float acc[2][2][4];
++#pragma unroll
++  for (int m = 0; m < 2; ++m)
++#pragma unroll
++    for (int n = 0; n < 2; ++n)
++      acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
++
++  const int n_blk16 = K >> 4;
++  const int n_blk32 = K >> 5;
++  const int64_t e_base_c = (int64_t)e * N * (K >> 1) + (int64_t)n_block * (K >> 1);
++  const int64_t e_base_s = (int64_t)e * N * n_blk32 + (int64_t)n_block * n_blk32;
++
++  for (int k0 = 0; k0 < K; k0 += 64) {
++    {
++      const int mr = tid >> 2;
++      const int w8 = (tid & 3) * 8;
++      const int rt = sRoute[mr];
++      if (rt >= 0) {
++        *reinterpret_cast<uint2*>(&sA[mr][w8]) =
++            __ldg(reinterpret_cast<const uint2*>(inter_codes + (int64_t)rt * (K >> 1) + (k0 >> 1) + w8));
++        if (w8 == 0)
++          *reinterpret_cast<uint32_t*>(&sSFA[mr][0]) =
++              __ldg(reinterpret_cast<const uint32_t*>(inter_scales + (int64_t)rt * n_blk16 + (k0 >> 4)));
++      } else {
++        *reinterpret_cast<uint2*>(&sA[mr][w8]) = make_uint2(0, 0);
++        if (w8 == 0) *reinterpret_cast<uint32_t*>(&sSFA[mr][0]) = 0;
++      }
++    }
++    {
++      const int nr = tid >> 3;
++      const int w4 = (tid & 7) * 4;
++      if (n_block + nr < N) {
++        *reinterpret_cast<uint32_t*>(&sB[nr][w4]) =
++            __ldg(reinterpret_cast<const uint32_t*>(w2_codes + e_base_c + (int64_t)nr * (K >> 1) + (k0 >> 1) + w4));
++        if (w4 == 0) {
++          const int blk32 = k0 >> 5;
++          uint8_t s0 = __ldg(w2_scales + e_base_s + (int64_t)nr * n_blk32 + blk32);
++          uint8_t s1 = __ldg(w2_scales + e_base_s + (int64_t)nr * n_blk32 + blk32 + 1);
++          sSFB[nr][0] = s0; sSFB[nr][1] = s0;
++          sSFB[nr][2] = s1; sSFB[nr][3] = s1;
++        }
++      } else {
++        *reinterpret_cast<uint32_t*>(&sB[nr][w4]) = 0;
++        if (w4 == 0) *reinterpret_cast<uint32_t*>(&sSFB[nr][0]) = 0;
++      }
++    }
++    __syncthreads();
++
++#pragma unroll
++    for (int m = 0; m < 2; ++m) {
++      const int r0 = wm * 32 + m * 16 + gid;
++      const int r1 = r0 + 8;
++      uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[r0][tid4 * 4]);
++      uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[r1][tid4 * 4]);
++      uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[r0][16 + tid4 * 4]);
++      uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[r1][16 + tid4 * 4]);
++      uint32_t sfa = (tid4 == 0) ? *reinterpret_cast<const uint32_t*>(&sSFA[r0][0])
++                   : (tid4 == 1) ? *reinterpret_cast<const uint32_t*>(&sSFA[r1][0]) : 0u;
++#pragma unroll
++      for (int n = 0; n < 2; ++n) {
++        const int c0 = wn * 16 + n * 8 + gid;
++        uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sB[c0][tid4 * 4]);
++        uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sB[c0][16 + tid4 * 4]);
++        uint32_t sfb = (tid4 == 0) ? *reinterpret_cast<const uint32_t*>(&sSFB[c0][0]) : 0u;
++        asm volatile(
++            "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
++            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11, %12}, {%13}, {%14, %15};\n"
++            : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
++            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
++              "r"(sfa), "n"(0), "n"(0), "r"(sfb), "n"(0), "n"(0));
++      }
++    }
++    __syncthreads();
++  }
++
++#pragma unroll
++  for (int m = 0; m < 2; ++m) {
++    const int mr0 = wm * 32 + m * 16 + gid;
++    const int mr1 = mr0 + 8;
++    const int rt0 = sRoute[mr0];
++    const int rt1 = sRoute[mr1];
++    const float w0 = sWt[mr0];
++    const float w1 = sWt[mr1];
++#pragma unroll
++    for (int n = 0; n < 2; ++n) {
++      const int col = n_block + wn * 16 + n * 8 + tid4 * 2;
++      if (col < N) {
++        if (rt0 >= 0) {
++          out_f32[(int64_t)rt0 * N + col]     = acc[m][n][0] * w0;
++          out_f32[(int64_t)rt0 * N + col + 1] = acc[m][n][1] * w0;
++        }
++        if (rt1 >= 0) {
++          out_f32[(int64_t)rt1 * N + col]     = acc[m][n][2] * w1;
++          out_f32[(int64_t)rt1 * N + col + 1] = acc[m][n][3] * w1;
++        }
++      }
++    }
++  }
++}
++}
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 027e86c..3a2f3ce 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -85,6 +85,11 @@ pub const Engine = struct {
+     top_weights: CUdeviceptr = 0,
+     latent_in: CUdeviceptr = 0,
+     moe_inter: CUdeviceptr = 0,
++    moe_x_fp4: CUdeviceptr = 0,
++    moe_x_sf: CUdeviceptr = 0,
++    moe_inter_fp4: CUdeviceptr = 0,
++    moe_inter_sf: CUdeviceptr = 0,
++    nvfp4_tc: bool = true,
+     latent_out: CUdeviceptr = 0,
+     latent_out_f32: CUdeviceptr = 0,
+     latent_norm: CUdeviceptr = 0,
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 4d0e557..4053f5d 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -1,4 +1,5 @@
+ //! Mistral 5 CUDA kernel handles, pooled slot buffers, shard loader, and BF16 logit sampler.
+ const std = @import("std");
++extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+ const config_mod = @import("config.zig");
+ const cuda_api = @import("cuda_api.zig");
+@@ -38,6 +38,9 @@ pub const Kernels = struct {
+     moe_build_tiles: CUfunction,
+     nvfp4_moe_w1_tc: CUfunction,
+     nvfp4_moe_w2_tc: CUfunction,
++    quant_bf16_to_nvfp4: CUfunction,
++    nvfp4_moe_w1_fp4tc: CUfunction,
++    nvfp4_moe_w2_fp4tc: CUfunction,
+     gdp_chain_fused: CUfunction,
+     gdp_conv1d_silu_prefill: CUfunction,
+     gdp_conv1d_save_state: CUfunction,
+@@ -89,6 +92,9 @@ pub const Kernels = struct {
+             .moe_build_tiles = try c.getFn(mod, "tf_ml5_moe_build_tiles"),
+             .nvfp4_moe_w1_tc = try c.getFn(mod, "tf_ml5_nvfp4_moe_w1_tc"),
+             .nvfp4_moe_w2_tc = try c.getFn(mod, "tf_ml5_nvfp4_moe_w2_tc"),
++            .quant_bf16_to_nvfp4 = try c.getFn(mod, "tf_ml5_quant_bf16_to_nvfp4"),
++            .nvfp4_moe_w1_fp4tc = try c.getFn(mod, "tf_ml5_nvfp4_moe_w1_fp4tc"),
++            .nvfp4_moe_w2_fp4tc = try c.getFn(mod, "tf_ml5_nvfp4_moe_w2_fp4tc"),
+             .gdp_chain_fused = try c.getFn(mod, "tf_ml5_gdp_chain_fused"),
+             .gdp_conv1d_silu_prefill = try c.getFn(mod, "tf_ml5_gdp_conv1d_silu_prefill"),
+             .gdp_conv1d_save_state = try c.getFn(mod, "tf_ml5_gdp_conv1d_save_state"),
+@@ -347,6 +353,12 @@ pub fn allocRuntimeBuffers(self: anytype) !void {
+     self.top_weights = try self.trackAlloc(mb * 16 * 4);
+     self.latent_in = try self.trackAlloc(mb * latent * 2);
+     self.moe_inter = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
++    self.moe_x_fp4 = try self.trackAlloc(mb * (latent / 2));
++    self.moe_x_sf = try self.trackAlloc(mb * (latent / 16));
++    self.moe_inter_fp4 = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * (hidden_e / 2));
++    self.moe_inter_sf = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * (hidden_e / 16));
++    self.nvfp4_tc = if (getenv("TENSORFOLD_NVFP4_TC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
++    std.debug.print("NVFP4 MoE prefill: {s}\n", .{if (self.nvfp4_tc) "native SM121a FP4 Tensor Cores (W4A4)" else "BF16-unpacked Tensor Cores (W4A16)"});
+     self.latent_out = try self.trackAlloc(mb * latent * 2);
+     self.latent_out_f32 = try self.trackAlloc(mb * cfg.moe.num_experts_per_tok * latent * 4);
+     self.latent_norm = try self.trackAlloc(mb * latent * 2);
+@@ -740,44 +752,98 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             var args = [_]?*anyopaque{ &pids, &pst, &pss, &pte, &pts, &ptc, &pnt, &pB, &ptk, &pe };
+             try self.cuda.launchOn(self.stream, self.k.moe_build_tiles, .{ 1, 1, 1 }, .{ 512, 1, 1 }, 0, &args);
+         }
+-        {
+-            var px = self.latent_in;
+-            var pc = m.w1_codes;
+-            var ps = m.w1_scales;
+-            var pg = m.w1_global;
+-            var pst = self.moe_sorted_tok;
+-            var pss = self.moe_sorted_slot;
+-            var pte = self.moe_tile_expert;
+-            var pts = self.moe_tile_start;
+-            var ptc = self.moe_tile_cnt;
+-            var pnt = self.moe_num_tiles;
+-            var po = self.moe_inter;
+-            var ptk = topk;
+-            var pn = hidden_e;
+-            var pk = latent;
+-            var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
+-            var pinv: f32 = 1.0 / psc;
+-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pg, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
+-            try self.cuda.launchOn(self.stream, self.k.nvfp4_moe_w1_tc, .{ @intCast(@divTrunc(hidden_e + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
+-        }
+-        {
+-            var px = self.moe_inter;
+-            var pc = m.w2_codes;
+-            var ps = m.w2_scales;
+-            var pg = m.w2_global;
+-            var pst = self.moe_sorted_tok;
+-            var pss = self.moe_sorted_slot;
+-            var pte = self.moe_tile_expert;
+-            var pts = self.moe_tile_start;
+-            var ptc = self.moe_tile_cnt;
+-            var pnt = self.moe_num_tiles;
+-            var pwts = self.top_weights;
+-            var po = self.latent_out_f32;
+-            var ptk = topk;
+-            var pn = latent;
+-            var pk = hidden_e;
+-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pg, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
+-            try self.cuda.launchOn(self.stream, self.k.nvfp4_moe_w2_tc, .{ @intCast(@divTrunc(latent + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
++        if (self.nvfp4_tc and @rem(latent, 64) == 0 and @rem(hidden_e, 64) == 0) {
++            {
++                var px = self.latent_in;
++                var pdc = self.moe_x_fp4;
++                var pds = self.moe_x_sf;
++                var pr = B;
++                var pk = latent;
++                var args = [_]?*anyopaque{ &px, &pdc, &pds, &pr, &pk };
++                try self.cuda.launchOn(self.stream, self.k.quant_bf16_to_nvfp4, .{ @intCast(B), 1, 1 }, .{ 64, 1, 1 }, 0, &args);
++            }
++            {
++                var pxc = self.moe_x_fp4;
++                var pxs = self.moe_x_sf;
++                var pc = m.w1_codes;
++                var ps = m.w1_scales;
++                var pg = m.w1_global;
++                var pst = self.moe_sorted_tok;
++                var pss = self.moe_sorted_slot;
++                var pte = self.moe_tile_expert;
++                var pts = self.moe_tile_start;
++                var ptc = self.moe_tile_cnt;
++                var pnt = self.moe_num_tiles;
++                var poc = self.moe_inter_fp4;
++                var pos = self.moe_inter_sf;
++                var ptk = topk;
++                var pn = hidden_e;
++                var pk = latent;
++                var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
++                var pinv: f32 = 1.0 / psc;
++                var args = [_]?*anyopaque{ &pxc, &pxs, &pc, &ps, &pg, &pst, &pss, &pte, &pts, &ptc, &pnt, &poc, &pos, &ptk, &pn, &pk, &psc, &pinv };
++                try self.cuda.launchOn(self.stream, self.k.nvfp4_moe_w1_fp4tc, .{ @intCast(@divTrunc(hidden_e + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
++            }
++            {
++                var pxc = self.moe_inter_fp4;
++                var pxs = self.moe_inter_sf;
++                var pc = m.w2_codes;
++                var ps = m.w2_scales;
++                var pg = m.w2_global;
++                var pst = self.moe_sorted_tok;
++                var pss = self.moe_sorted_slot;
++                var pte = self.moe_tile_expert;
++                var pts = self.moe_tile_start;
++                var ptc = self.moe_tile_cnt;
++                var pnt = self.moe_num_tiles;
++                var pwts = self.top_weights;
++                var po = self.latent_out_f32;
++                var ptk = topk;
++                var pn = latent;
++                var pk = hidden_e;
++                var args = [_]?*anyopaque{ &pxc, &pxs, &pc, &ps, &pg, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
++                try self.cuda.launchOn(self.stream, self.k.nvfp4_moe_w2_fp4tc, .{ @intCast(@divTrunc(latent + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
++            }
++        } else {
++            {
++                var px = self.latent_in;
++                var pc = m.w1_codes;
++                var ps = m.w1_scales;
++                var pg = m.w1_global;
++                var pst = self.moe_sorted_tok;
++                var pss = self.moe_sorted_slot;
++                var pte = self.moe_tile_expert;
++                var pts = self.moe_tile_start;
++                var ptc = self.moe_tile_cnt;
++                var pnt = self.moe_num_tiles;
++                var po = self.moe_inter;
++                var ptk = topk;
++                var pn = hidden_e;
++                var pk = latent;
++                var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
++                var pinv: f32 = 1.0 / psc;
++                var args = [_]?*anyopaque{ &px, &pc, &ps, &pg, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
++                try self.cuda.launchOn(self.stream, self.k.nvfp4_moe_w1_tc, .{ @intCast(@divTrunc(hidden_e + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
++            }
++            {
++                var px = self.moe_inter;
++                var pc = m.w2_codes;
++                var ps = m.w2_scales;
++                var pg = m.w2_global;
++                var pst = self.moe_sorted_tok;
++                var pss = self.moe_sorted_slot;
++                var pte = self.moe_tile_expert;
++                var pts = self.moe_tile_start;
++                var ptc = self.moe_tile_cnt;
++                var pnt = self.moe_num_tiles;
++                var pwts = self.top_weights;
++                var po = self.latent_out_f32;
++                var ptk = topk;
++                var pn = latent;
++                var pk = hidden_e;
++                var args = [_]?*anyopaque{ &px, &pc, &ps, &pg, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
++                try self.cuda.launchOn(self.stream, self.k.nvfp4_moe_w2_tc, .{ @intCast(@divTrunc(latent + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
++            }
+         }
+         {
+             var pin = self.latent_out_f32;
