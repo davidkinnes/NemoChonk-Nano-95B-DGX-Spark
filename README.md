@@ -1,7 +1,7 @@
 <h1 align="center">Mistral 5 Nano (NemoChonk 95B-A7B) on one DGX Spark</h1>
 
 <p align="center">
-  <img src="assets/banner.jpg" alt="Mistral 5 Nano on one DGX Spark. TensorFold achieved 41.74 tok/s for greedy code, 96.33 tok/s across four streams, 2,385 tok/s cold prefill and 85 ms to first token on a repeated prompt." width="100%" />
+  <img src="assets/banner-gb10-ee26f74a.jpg" alt="Mistral 5 Nano on one DGX Spark. TensorFold achieved 41.74 tok/s for greedy code, 96.33 tok/s across four streams, 2,385 tok/s cold prefill and 85 ms to first token on a repeated prompt." width="100%" />
 </p>
 
 <p align="center">
