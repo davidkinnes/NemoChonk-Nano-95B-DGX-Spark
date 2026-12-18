@@ -1,22 +1,22 @@
 <h1 align="center">Mistral 5 Nano (NemoChonk 95B-A7B) on one DGX Spark</h1>
 
 <p align="center">
-  <img src="assets/banner-gb10-04370d98.png" alt="Mistral 5 Nano on one DGX Spark. TensorFold achieved 41.68 tok/s for greedy code, 95.90 tok/s across four streams, 2,520 tok/s cold prefill on 19,105 tokens and 85.66 ms to first token on a repeated prompt." width="100%" />
+  <img src="assets/banner-gb10-08fdf902.png" alt="Mistral 5 Nano on one DGX Spark. TensorFold with 1M context across 8 slots and learned DSA: 41.68 tok/s greedy code, 95.90 tok/s across four streams, 2,520 tok/s cold prefill on 19,105 tokens, 114 GiB RAM and 85.66 ms cached TTFT." width="100%" />
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/CUDA-13.0_%7C_DGX_Spark_(sm__121)-76B900.svg" alt="CUDA 13.0 DGX Spark sm_121" />
-  <img src="https://img.shields.io/badge/Context-512K_x_8_Slots_(FP8_KV)-orange.svg" alt="Context 512K x 8 Slots" />
+  <img src="https://img.shields.io/badge/Context-1M_x_8_Slots_(FP8_KV)-orange.svg" alt="Context 1M x 8 Slots" />
   <img src="https://img.shields.io/badge/Weights-MXFP4_MoE_%2B_MTP3-FFAF00.svg" alt="MXFP4 MoE + MTP3" />
 </p>
 
-Serve [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, `sm_121`). The model has 95.2B parameters, with 6.7B active per token. Both backends use native MXFP4 experts, three-token speculative decoding and a default context of 524,288 tokens across eight slots.
+Serve [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, `sm_121`). The model has 95.2B parameters, with 6.7B active per token. Both backends use native MXFP4 experts, three-token speculative decoding and a default context of 1,048,576 tokens across eight slots.
 
 - **TensorFold** is the default. The [native Zig and CUDA engine](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5) supports [function calls](#native-function-calls) in JSON and streaming chat completions. Choose it for interactive generation and repeated prompts.
 - **vLLM** runs Mistral's fork in Docker with a [GB10 patch for Humming](patches/0001-sm12x-mxfp4-routed-experts.patch). Choose it for `/v1/responses` or [long first-time prompts](#prefill).
 
-**Long-context recall** depends on the attention mode. TensorFold allocates 512K positions per slot, but its default sparse attention uses only the most recent 2,048 positions. For retrieval from earlier in a prompt, use vLLM or try [experimental learned attention](#learned-attention).
+**Long-context recall** uses [learned sparse attention](#learned-attention) (`TENSORFOLD_LEARNED_DSA=1`) by default on TensorFold so target layers rank all causal keys across the 1M context instead of attending only to the most recent 2,048 positions. Set `TENSORFOLD_LEARNED_DSA=0` for the faster recent-window approximation, or use vLLM.
 
 [Quick start](#quick-start) · [Performance](#performance) · [Rebuild and benchmark](#rebuild-and-benchmark) · [Live telemetry](#4-live-telemetry-backendtensorfold)
 
@@ -94,10 +94,10 @@ TensorFold decodes faster at every concurrency tested and resumes a conversation
 
 #### Startup and footprint
 
-| Metric | TensorFold | vLLM |
-|---|---:|---:|
-| Cold startup | **about 20 s** | about 3 min (5–6 min on first launch) |
-| System RAM used | **78 GiB** (44 GiB free) | 108 GiB (13 GiB free) |
+| Metric | TensorFold (1M × 8, learned DSA) | TensorFold (512K × 8, recent window) | vLLM |
+|---|---:|---:|---:|
+| Cold startup | **about 55 s** | **about 20 s** | about 3 min (5–6 min on first launch) |
+| System RAM used | **114 GiB** (9 GiB free) | **78 GiB** (44 GiB free) | 108 GiB (13 GiB free) |
 
 ### GB10 optimizations
 
@@ -111,9 +111,9 @@ The prefill kernel converts each accessible FP8 key and value to BF16 once per l
 
 ### Learned attention
 
-After rebuilding, start with `TENSORFOLD_LEARNED_DSA=1 ./start.sh` to let the target model rank all causal keys and select up to 2,048 positions per query. The draft model still uses the recent window. The experimental path needs about 8 GiB extra for index keys at 512K × 8 slots, plus scratch space. Scoring work grows quadratically with prompt length. Run `python3 scripts/tensorfold_bench.py --recall-only` on a fresh server in each mode to compare recall.
+`TENSORFOLD_LEARNED_DSA=1` is enabled by default so the target model ranks all causal keys and selects up to 2,048 positions per query. The draft model still uses the recent 2,048-token window (the target model verifies every drafted token, so draft window size does not affect recall). Learned selection needs about 16 GiB extra for index keys at 1M × 8 slots (~8 GiB at 512K × 8 or 1M × 4), plus scratch space, and scoring work grows quadratically with prompt length. Set `TENSORFOLD_LEARNED_DSA=0` to revert to the recent-window approximation. Run `python3 scripts/tensorfold_bench.py --recall-only` on a fresh server in each mode to compare recall.
 
-In a single passphrase test, learned selection returned the correct answer at 440, 2,465 and 6,110 tokens. The default returned the correct answer at 440, a wrong answer at 2,465 and no final answer within 96 generated tokens at 6,110. At 6,110 tokens, server prefill took 4.53 seconds with learned selection and 2.53 seconds with the recent window. This small test does not establish 512K recall or parity with vLLM.
+In a single passphrase test, learned selection returned the correct answer at 440, 2,465 and 6,110 tokens (and at 4,524 tokens with 1M × 8 slots). The recent-window mode returned the correct answer at 440, a wrong answer at 2,465 and no final answer within 96 generated tokens at 6,110. At 6,110 tokens, server prefill took 4.53 seconds with learned selection and 2.53 seconds with the recent window. This small test does not establish full 1M recall or parity with vLLM.
 
 ### Rebuild and benchmark
 
@@ -258,7 +258,7 @@ From the [NVIDIA DGX Spark Porting Guide](https://docs.nvidia.com/dgx/dgx-spark-
 ## Gotchas
 
 - **Reverse proxies / OpenAI routers injecting `chat_template_kwargs`:** Mistral's tokenizer (`--tokenizer-mode mistral`) rejects `chat_template` / `chat_template_kwargs` with HTTP 400 (`chat_template is not supported for Mistral tokenizers`). Configure your proxy to use `reasoning_effort` (`low`/`high`/`max`) instead of `chat_template_kwargs.enable_thinking`.
-- **1M context (`CONTEXT=1048576`):** Fits inside the `~44.6 GiB` FP8 KV pool on a dedicated 123 GiB Spark (`524288` is the default for comfortable concurrency).
+- **1M context (`CONTEXT=1048576`, 8 slots):** Default for both backends on a dedicated 123 GiB Spark. With `TENSORFOLD_LEARNED_DSA=1`, TensorFold uses ~113 GiB total (~10 GiB headroom); lower `CONTEXT=524288` or `SLOTS=4` if you need more UMA headroom.
 - **Port exposure.** The native TensorFold server binds to all interfaces and does not enforce `API_KEY`. Restrict access with a firewall or an authenticated reverse proxy. The `HOST` and `API_KEY` serving options apply to vLLM.
 
 ---

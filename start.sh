@@ -76,13 +76,14 @@ fi
 if [[ "$BACKEND" == "tensorfold" ]]; then
   TF_CMD=("$TENSORFOLD_BIN_DIR/tensorfold-mistral5" "$MODEL_DIR" "$TENSORFOLD_BIN_DIR/mistral5_ops.cubin" "$PORT" "$CONTEXT" "$SLOTS")
   if (( DRY )); then
+    printf 'TENSORFOLD_LEARNED_DSA=%q ' "$TENSORFOLD_LEARNED_DSA"
     printf '%q ' "${TF_CMD[@]}"
     echo ""
     exit 0
   fi
   mkdir -p "$STATE_DIR"
-  log "Starting TensorFold Mistral 5 ($SERVED_NAME, context=$CONTEXT, slots=$SLOTS, port=$PORT)"
-  nohup "${TF_CMD[@]}" >"$TENSORFOLD_LOG_FILE" 2>&1 &
+  log "Starting TensorFold Mistral 5 ($SERVED_NAME, context=$CONTEXT, slots=$SLOTS, learned_dsa=$TENSORFOLD_LEARNED_DSA, port=$PORT)"
+  nohup env TENSORFOLD_LEARNED_DSA="$TENSORFOLD_LEARNED_DSA" "${TF_CMD[@]}" >"$TENSORFOLD_LOG_FILE" 2>&1 &
   echo $! > "$TENSORFOLD_PID_FILE"
 else
   VLLM_ARGS=(
