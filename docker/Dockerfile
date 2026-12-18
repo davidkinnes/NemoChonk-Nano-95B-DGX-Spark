@@ -26,8 +26,8 @@ RUN git init \
     && git fetch --depth 1 origin "${MISTRAL_VLLM_COMMIT}" \
     && git checkout FETCH_HEAD
 
-COPY patches/ /tmp/patches/
-RUN for p in /tmp/patches/*.patch; do git apply "$p"; done && rm -rf /tmp/patches
+COPY patches/0001-sm12x-mxfp4-routed-experts.patch /tmp/mxfp4.patch
+RUN git apply /tmp/mxfp4.patch
 
 RUN uv pip install --extra-index-url https://download.pytorch.org/whl/cu130 -r requirements/build/cuda.txt \
     && uv pip install --extra-index-url https://download.pytorch.org/whl/cu130 --no-build-isolation -e . \

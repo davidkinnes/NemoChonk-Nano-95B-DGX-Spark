@@ -15,43 +15,63 @@ if [[ -f ./.env ]]; then
 fi
 unset _line _key _value
 
-# Model & container
-MODEL_ID="${MODEL_ID:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
-SERVED_NAME="${SERVED_NAME:-NemoChonk-Nano-95B-A7B-Preview}"
-IMAGE="${IMAGE:-nemochonk-nano-spark:preview}"
+# Profiles have separate images, weight directories and caches.
+BACKEND="${BACKEND:-tensorfold}"
+MODEL_VARIANT="${MODEL_VARIANT:-nvfp4}"
+case "$BACKEND" in
+  vllm|tensorfold) ;;
+  *) echo "BACKEND must be vllm or tensorfold" >&2; exit 1 ;;
+esac
+MODEL_BASE=NemoChonk-Nano-95B-A7B-Preview
+SERVED_NAME="${SERVED_NAME:-$MODEL_BASE}"
 CONTAINER_NAME="${CONTAINER_NAME:-nemochonk-nano}"
+MODELS_DIR="${MODELS_DIR:-$HOME/.cache/nemochonk/models}"
+CACHE_DIR="${CACHE_DIR:-$HOME/.cache/nemochonk/cache}"
+STATE_DIR="${STATE_DIR:-./.state}"
+case "$MODEL_VARIANT" in
+  nvfp4)
+    NVFP4_RECIPE_COMMIT=354e904aefd3199fabe2256cf8b43ddded04148d
+    MODEL_ID="${MODEL_ID:-sojufx/$MODEL_BASE-NVFP4}"
+    MODEL_REVISION="${MODEL_REVISION:-5d2bd225d8166ca954b4a6f949d3394c51673505}"
+    MODEL_DIR="${MODEL_DIR:-$MODELS_DIR/$MODEL_BASE-NVFP4}"
+    IMAGE="${IMAGE:-nemochonk-nano-spark:nvfp4-${NVFP4_RECIPE_COMMIT:0:7}}"
+    MOE_BACKEND="${MOE_BACKEND:-flashinfer_cutlass}"
+    MTP_TOKENS="${MTP_TOKENS:-1}"
+    ;;
+  original)
+    MODEL_ID="${MODEL_ID:-mistralai/$MODEL_BASE}"
+    MODEL_REVISION="${MODEL_REVISION:-9cd610c3f4de49ebdaed5ca745acee74757713d6}"
+    MODEL_DIR="${MODEL_DIR:-$MODELS_DIR/$MODEL_BASE}"
+    IMAGE="${IMAGE:-nemochonk-nano-spark:preview}"
+    MOE_BACKEND="${MOE_BACKEND:-humming}"
+    MTP_TOKENS="${MTP_TOKENS:-3}"
+    ;;
+  *) echo "MODEL_VARIANT must be nvfp4 or original" >&2; exit 1 ;;
+esac
 
 # Pinned upstream Mistral vLLM fork commit + precompiled aarch64 wheel commit
 MISTRAL_VLLM_REPO="${MISTRAL_VLLM_REPO:-https://github.com/mistral/Mistral5-NemoChonk-Preview.git}"
 MISTRAL_VLLM_COMMIT="${MISTRAL_VLLM_COMMIT:-16916ca8d880553d3fa46e40715654c1b6d2f2c3}"
 VLLM_PRECOMPILED_COMMIT="${VLLM_PRECOMPILED_COMMIT:-5443de9e975463966b139b7d0432f074b3f0cfc2}"
 
-# Storage
-MODELS_DIR="${MODELS_DIR:-$HOME/.cache/nemochonk/models}"
-MODEL_DIR="${MODEL_DIR:-$MODELS_DIR/NemoChonk-Nano-95B-A7B-Preview}"
-CACHE_DIR="${CACHE_DIR:-$HOME/.cache/nemochonk/cache}"
-STATE_DIR="${STATE_DIR:-./.state}"
-
 # Network
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 API_KEY="${API_KEY:-}"
 
-# Backend: "tensorfold" (native Zig + CUDA) or "vllm" (Docker). See README.md for GB10 benchmarks.
-BACKEND="${BACKEND:-tensorfold}"
+# Native TensorFold
 TENSORFOLD_REPO="${TENSORFOLD_REPO:-https://github.com/davidkinnes/TensorFold.git}"
-TENSORFOLD_BRANCH="${TENSORFOLD_BRANCH:-feat/mistral5}"
-TENSORFOLD_BIN_DIR="${TENSORFOLD_BIN_DIR:-$CACHE_DIR/tensorfold-bin}"
+TENSORFOLD_REF="${TENSORFOLD_REF:-${TENSORFOLD_BRANCH:-152b6032a873569beff4ec23c98a9cece6e025c4}}"
+TENSORFOLD_BIN_DIR="${TENSORFOLD_BIN_DIR:-$CACHE_DIR/tensorfold-bin/$MODEL_VARIANT}"
+export TENSORFOLD_BUILD="$MODEL_VARIANT:${TENSORFOLD_GB10_PATCH:-1}:$TENSORFOLD_REF"
 TENSORFOLD_PID_FILE="${TENSORFOLD_PID_FILE:-$STATE_DIR/tensorfold-mistral5.pid}"
 TENSORFOLD_LOG_FILE="${TENSORFOLD_LOG_FILE:-$STATE_DIR/tensorfold-mistral5.log}"
 export TENSORFOLD_LEARNED_DSA="${TENSORFOLD_LEARNED_DSA:-1}"
 
 # Serving defaults (DGX Spark GB10 sm_121)
 CONTEXT="${CONTEXT:-1048576}"
-SLOTS="${SLOTS:-8}"
+SLOTS="${SLOTS:-6}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.85}"
-MOE_BACKEND="${MOE_BACKEND:-humming}"
-MTP_TOKENS="${MTP_TOKENS:-3}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-1}"
 DROP_CACHES="${DROP_CACHES:-1}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-900}"

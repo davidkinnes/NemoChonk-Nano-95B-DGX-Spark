@@ -46,14 +46,18 @@ if (( ! DRY )) && [[ "$MODE" == "start" ]] && running; then
 fi
 
 if (( ! DRY )); then
+  # Both engines serve the same model ID. Avoid accepting the other engine's health check.
+  if ! running && curl -fs --max-time 2 "http://127.0.0.1:$PORT/health" >/dev/null; then
+    die "An existing server is using :$PORT. Stop its backend before switching to $BACKEND."
+  fi
   if [[ "$BACKEND" == "tensorfold" ]]; then
-    if [[ ! -x "$TENSORFOLD_BIN_DIR/tensorfold-mistral5" || ! -f "$TENSORFOLD_BIN_DIR/mistral5_ops.cubin" || ! -f "$MODEL_DIR/params.json" ]]; then
-      ./scripts/prepare-tensorfold.sh
+    if [[ ! -x "$TENSORFOLD_BIN_DIR/tensorfold-mistral5" || ! -f "$TENSORFOLD_BIN_DIR/mistral5_ops.cubin" ||
+          "$(cat "$TENSORFOLD_BIN_DIR/build-profile" 2>/dev/null)" != "$TENSORFOLD_BUILD" ]]; then
+      ./scripts/prepare-tensorfold.sh --skip-download
     fi
+    ./scripts/prepare-weights.sh
   else
-    if ! docker image inspect "$IMAGE" >/dev/null 2>&1 || [[ ! -f "$MODEL_DIR/params.json" ]]; then
-      ./scripts/prepare.sh
-    fi
+    ./scripts/prepare.sh
   fi
 fi
 
@@ -82,7 +86,7 @@ if [[ "$BACKEND" == "tensorfold" ]]; then
     exit 0
   fi
   mkdir -p "$STATE_DIR"
-  log "Starting TensorFold Mistral 5 ($SERVED_NAME, context=$CONTEXT, slots=$SLOTS, learned_dsa=$TENSORFOLD_LEARNED_DSA, port=$PORT)"
+  log "Starting TensorFold Mistral 5 ($SERVED_NAME, variant=$MODEL_VARIANT, context=$CONTEXT, slots=$SLOTS, learned_dsa=$TENSORFOLD_LEARNED_DSA, port=$PORT)"
   nohup env TENSORFOLD_LEARNED_DSA="$TENSORFOLD_LEARNED_DSA" "${TF_CMD[@]}" >"$TENSORFOLD_LOG_FILE" 2>&1 &
   echo $! > "$TENSORFOLD_PID_FILE"
 else
@@ -102,6 +106,18 @@ else
     --max-num-seqs "$SLOTS"
     --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
   )
+
+  if [[ "$MODEL_VARIANT" == nvfp4 ]]; then
+    # Preserve the patched FlashInfer kernels prebuilt under /root/.cache in the image.
+    RUNTIME_ARGS=(-e NEMO_TRUNK=fp8 -e NEMO_FP8_HEAD=1 -e NEMO_CALIBRATE=0
+                  -v "$CACHE_DIR/nvfp4/vllm:/root/.cache/vllm")
+    VLLM_ARGS+=(--dtype bfloat16)
+    if [[ "$LANGUAGE_MODEL_ONLY" == 0 ]]; then
+      VLLM_ARGS+=(--mm-encoder-attn-backend TORCH_SDPA)
+    fi
+  else
+    RUNTIME_ARGS=(-v "$CACHE_DIR:/root/.cache")
+  fi
 
   if [[ "$LANGUAGE_MODEL_ONLY" == "1" ]]; then
     VLLM_ARGS+=(--language-model-only)
@@ -125,7 +141,7 @@ else
     --shm-size 32g
     --ulimit memlock=-1
     -v "$MODEL_DIR:/models:ro"
-    -v "$CACHE_DIR:/root/.cache"
+    "${RUNTIME_ARGS[@]}"
     "$IMAGE"
     "${VLLM_ARGS[@]}"
     "${USER_ARGS[@]}"
@@ -138,22 +154,29 @@ else
   fi
 
   docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  log "Starting $CONTAINER_NAME ($SERVED_NAME, context=$CONTEXT, slots=$SLOTS, moe=$MOE_BACKEND, mtp=$MTP_TOKENS, port=$PORT)"
+  log "Starting $CONTAINER_NAME ($SERVED_NAME, variant=$MODEL_VARIANT, context=$CONTEXT, slots=$SLOTS, moe=$MOE_BACKEND, mtp=$MTP_TOKENS, port=$PORT)"
   "${DOCKER_CMD[@]}" >/dev/null
 fi
 
 API_HOST="$HOST"; [[ "$HOST" == "0.0.0.0" || "$HOST" == "::" ]] && API_HOST="127.0.0.1"
 URL="http://${API_HOST}:${PORT}"
 
-log "Waiting up to ${WAIT_TIMEOUT}s for ${URL}/health (first boot compiles FlashInfer JIT kernels once and caches them in $CACHE_DIR)"
+log "Waiting up to ${WAIT_TIMEOUT}s for ${URL}/health"
+startup_logs() {
+  if [[ "$BACKEND" == tensorfold ]]; then
+    tail -n 60 "$TENSORFOLD_LOG_FILE" >&2 || true
+  else
+    docker logs --tail 60 "$CONTAINER_NAME" >&2 || true
+  fi
+}
 waited=0
 until curl -sf -m 3 "${URL}/health" >/dev/null 2>&1; do
   if ! running; then
-    docker logs --tail 60 "$CONTAINER_NAME" >&2 || true
-    die "$CONTAINER_NAME exited during startup"
+    startup_logs
+    die "$BACKEND exited during startup"
   fi
   if (( waited >= WAIT_TIMEOUT )); then
-    docker logs --tail 40 "$CONTAINER_NAME" >&2 || true
+    startup_logs
     die "Timed out after ${WAIT_TIMEOUT}s waiting for ${URL}/health"
   fi
   sleep 5

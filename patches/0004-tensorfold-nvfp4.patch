@@ -1,0 +1,404 @@
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index 52bd2b9..d3d464b 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -111,10 +111,11 @@ __global__ void tf_ml5_moe_build_tiles(
+ }
+
+ // Tensor Core MXFP4 MoE W1 + Clamped ReLU^2: BM=128, BN=64, BK=32, 16 warps (4x4 = 512t, 56 regs), HMUL2 LUT!
+-__global__ void __launch_bounds__(512) tf_ml5_mxfp4_moe_w1_tc(
++__global__ void __launch_bounds__(512) tf_ml5_nvfp4_moe_w1_tc(
+     const __nv_bfloat16* __restrict__ X,
+     const uint8_t* __restrict__ w1_codes,
+     const uint8_t* __restrict__ w1_scales,
++    const float* __restrict__ global_scales,
+     const int32_t* __restrict__ sorted_tok,
+     const int32_t* __restrict__ sorted_slot,
+     const int32_t* __restrict__ tile_expert,
+@@ -179,7 +180,8 @@ __global__ void __launch_bounds__(512) tf_ml5_mxfp4_moe_w1_tc(
+       const int w4 = (tid & 3) * 4;
+       *reinterpret_cast<uint32_t*>(&sW[wr][w4]) =
+           __ldg(reinterpret_cast<const uint32_t*>(w1_codes + e_base_c + (int64_t)wr * (K >> 1) + blk * 16 + w4));
+-      if (w4 == 0) sS[wr] = ml5_e8m0_to_bf16x2(__ldg(w1_scales + e_base_s + (int64_t)wr * n_blocks + blk));
++      if (w4 == 0) sS[wr] = __float2bfloat162_rn(ml5_nvfp4_scale(
++          __ldg(w1_scales + e_base_s + (int64_t)wr * n_blocks + blk), __ldg(global_scales + e)));
+     }
+     __syncthreads();
+
+@@ -266,10 +268,11 @@ __global__ void tf_ml5_reduce_routes(const float* __restrict__ partial,
+ }
+
+ // Tensor Core MXFP4 MoE W2 + weighted per-route partials: BM=128, BN=64, BK=32, 16 warps (4x4 = 512t, 56 regs), HMUL2 LUT!
+-__global__ void __launch_bounds__(512) tf_ml5_mxfp4_moe_w2_tc(
++__global__ void __launch_bounds__(512) tf_ml5_nvfp4_moe_w2_tc(
+     const __nv_bfloat16* __restrict__ inter,
+     const uint8_t* __restrict__ w2_codes,
+     const uint8_t* __restrict__ w2_scales,
++    const float* __restrict__ global_scales,
+     const int32_t* __restrict__ sorted_tok,
+     const int32_t* __restrict__ sorted_slot,
+     const int32_t* __restrict__ tile_expert,
+@@ -346,7 +349,8 @@ __global__ void __launch_bounds__(512) tf_ml5_mxfp4_moe_w2_tc(
+       const int w4 = (tid & 3) * 4;
+       *reinterpret_cast<uint32_t*>(&sW[wr][w4]) =
+           __ldg(reinterpret_cast<const uint32_t*>(w2_codes + e_base_c + (int64_t)wr * (K >> 1) + blk * 16 + w4));
+-      if (w4 == 0) sS[wr] = ml5_e8m0_to_bf16x2(__ldg(w2_scales + e_base_s + (int64_t)wr * n_blocks + blk));
++      if (w4 == 0) sS[wr] = __float2bfloat162_rn(ml5_nvfp4_scale(
++          __ldg(w2_scales + e_base_s + (int64_t)wr * n_blocks + blk), __ldg(global_scales + e)));
+     }
+     __syncthreads();
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 4c7bed7..bf72a7e 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -55,6 +55,14 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t s) {
+   return __uint_as_float(bits);
+ }
+
++// NVFP4 scales for the sojufx repack. The loader checks that each adjacent
++// pair of 16-element blocks shares a scale, for both main and MTP experts.
++__device__ __forceinline__ float ml5_nvfp4_scale(uint8_t scale, float global_scale) {
++  __nv_fp8_e4m3 block;
++  block.__x = scale;
++  return static_cast<float>(block) * global_scale;
++}
++
+ }  // namespace
+
+ extern "C" {
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index 0e4e653..0c2282d 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -123,10 +123,11 @@ __global__ void tf_ml5_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16*
+ }
+
+ // Vectorized 128-bit MXFP4 MoE W1 + Clamped ReLU^2 for decode (gridDim.x=(N+3)/4, y=topk, z=B, block=128).
+-__global__ void tf_ml5_mxfp4_moe_w1_vec(
++__global__ void tf_ml5_nvfp4_moe_w1_vec(
+     const __nv_bfloat16* __restrict__ X,
+     const uint8_t* __restrict__ w1_codes,
+     const uint8_t* __restrict__ w1_scales,
++    const float* __restrict__ global_scales,
+     const int32_t* __restrict__ top_ids,
+     __nv_bfloat16* __restrict__ inter,
+     int B, int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
+@@ -149,7 +150,7 @@ __global__ void tf_ml5_mxfp4_moe_w1_vec(
+
+   float acc = 0.0f;
+   for (int blk = lane; blk < n_blocks; blk += 32) {
+-    acc += ml5_dot_mxfp4_blk(__ldg(codes16 + blk), e8m0_to_f32(__ldg(scales + blk)), x_row + blk * 32, lut);
++    acc += ml5_dot_mxfp4_blk(__ldg(codes16 + blk), ml5_nvfp4_scale(__ldg(scales + blk), __ldg(global_scales + e)), x_row + blk * 32, lut);
+   }
+   acc = warp_reduce_sum(acc);
+   if (lane == 0) {
+@@ -160,10 +161,11 @@ __global__ void tf_ml5_mxfp4_moe_w1_vec(
+ }
+
+ // Vectorized 128-bit MXFP4 MoE W2 + weighted accum for decode (gridDim.x=(N+3)/4, y=B, block=128).
+-__global__ void tf_ml5_mxfp4_moe_w2_vec(
++__global__ void tf_ml5_nvfp4_moe_w2_vec(
+     const __nv_bfloat16* __restrict__ inter,
+     const uint8_t* __restrict__ w2_codes,
+     const uint8_t* __restrict__ w2_scales,
++    const float* __restrict__ global_scales,
+     const int32_t* __restrict__ top_ids,
+     const float* __restrict__ top_weights,
+     __nv_bfloat16* __restrict__ out,
+@@ -188,7 +190,7 @@ __global__ void tf_ml5_mxfp4_moe_w2_vec(
+     float acc = 0.0f;
+ #pragma unroll 2
+     for (int blk = lane; blk < n_blocks; blk += 32) {
+-      acc += ml5_dot_mxfp4_blk(__ldg(codes16 + blk), e8m0_to_f32(__ldg(scales + blk)), xs + blk * 32, lut);
++      acc += ml5_dot_mxfp4_blk(__ldg(codes16 + blk), ml5_nvfp4_scale(__ldg(scales + blk), __ldg(global_scales + e)), xs + blk * 32, lut);
+     }
+     acc = warp_reduce_sum(acc);
+     if (lane == 0) total = fmaf(wt, acc, total);
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 80c160d..9818d95 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -169,6 +169,8 @@ pub const Engine = struct {
+         const latent: usize = cfg.moe.expert_latent_dim;
+         for (self.layers) |*l| {
+             if (l.spec.ffn == .moe) {
++                l.moe.w1_global = try self.trackAlloc(E * 4);
++                l.moe.w2_global = try self.trackAlloc(E * 4);
+                 l.moe.w1_codes = try self.trackAlloc(E * hidden_e * (latent / 2));
+                 l.moe.w1_scales = try self.trackAlloc(E * hidden_e * (latent / 32));
+                 l.moe.w2_codes = try self.trackAlloc(E * latent * (hidden_e / 2));
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index e95eff0..e309523 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -70,19 +70,7 @@ pub fn resolveMtpTarget(mtp: *MtpRuntime, cfg: *const config_mod.Config, name: [
+     if (!std.mem.startsWith(u8, name, "mtp_layers.0.")) return null;
+     const sub = name["mtp_layers.0.".len..];
+
+-    if (std.mem.startsWith(u8, sub, "experts.")) {
+-        const erest = sub["experts.".len..];
+-        const edot = std.mem.indexOfScalar(u8, erest, '.') orelse return null;
+-        const e = std.fmt.parseInt(usize, erest[0..edot], 10) catch return null;
+-        const esub = erest[edot + 1 ..];
+-        const hidden_e: usize = cfg.moe.expert_hidden_dim;
+-        const latent: usize = cfg.moe.expert_latent_dim;
+-        if (std.mem.eql(u8, esub, "w1.weight")) return .{ .copy_at = mtp.w.moe.w1_codes + e * hidden_e * (latent / 2) };
+-        if (std.mem.eql(u8, esub, "w1.weight_scale")) return .{ .copy_at = mtp.w.moe.w1_scales + e * hidden_e * (latent / 32) };
+-        if (std.mem.eql(u8, esub, "w2.weight")) return .{ .copy_at = mtp.w.moe.w2_codes + e * latent * (hidden_e / 2) };
+-        if (std.mem.eql(u8, esub, "w2.weight_scale")) return .{ .copy_at = mtp.w.moe.w2_scales + e * latent * (hidden_e / 32) };
+-        return null;
+-    }
++    if (std.mem.startsWith(u8, sub, "experts.")) return types.expertTarget(cfg, &mtp.w.moe, sub);
+
+     if (std.mem.eql(u8, sub, "attention_norm.weight")) return .{ .alloc_into = &mtp.w.attn_norm };
+     if (std.mem.eql(u8, sub, "attention.wq.weight")) return .{ .quant_fp8 = &mtp.w.mqa.wq };
+@@ -106,6 +94,8 @@ pub fn preallocExperts(eng: anytype) !void {
+     const E: usize = cfg.moe.num_experts;
+     const hidden_e: usize = cfg.moe.expert_hidden_dim;
+     const latent: usize = cfg.moe.expert_latent_dim;
++    eng.mtp.w.moe.w1_global = try eng.trackAlloc(E * 4);
++    eng.mtp.w.moe.w2_global = try eng.trackAlloc(E * 4);
+     eng.mtp.w.moe.w1_codes = try eng.trackAlloc(E * hidden_e * (latent / 2));
+     eng.mtp.w.moe.w1_scales = try eng.trackAlloc(E * hidden_e * (latent / 32));
+     eng.mtp.w.moe.w2_codes = try eng.trackAlloc(E * latent * (hidden_e / 2));
+@@ -285,7 +275,7 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, output: ?CUdeviceptr,
+         try eng.cuda.launchOn(eng.stream, eng.k.add_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
+     }
+
+-    // 6. Shortcut Latent MXFP4 MoE + shared expert
++    // 6. Shortcut Latent NVFP4 MoE + shared expert
+     try eng.recordMoeWeights(&w.moe, B, dim);
+
+     // 7. Fused final residual add + mtp_norm -> h_out_ptr
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 1f07fde..7e687ed 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -33,11 +33,11 @@ pub const Kernels = struct {
+     bf16_gemm_batch: CUfunction,
+     bf16_gemm_batch_f32out: CUfunction,
+     router_topk: CUfunction,
+-    mxfp4_moe_w1_vec: CUfunction,
+-    mxfp4_moe_w2_vec: CUfunction,
++    nvfp4_moe_w1_vec: CUfunction,
++    nvfp4_moe_w2_vec: CUfunction,
+     moe_build_tiles: CUfunction,
+-    mxfp4_moe_w1_tc: CUfunction,
+-    mxfp4_moe_w2_tc: CUfunction,
++    nvfp4_moe_w1_tc: CUfunction,
++    nvfp4_moe_w2_tc: CUfunction,
+     gdp_chain_fused: CUfunction,
+     gdp_conv1d_silu_prefill: CUfunction,
+     gdp_conv1d_save_state: CUfunction,
+@@ -82,11 +82,11 @@ pub const Kernels = struct {
+             .bf16_gemm_batch = try c.getFn(mod, "tf_ml5_bf16_gemm_batch"),
+             .bf16_gemm_batch_f32out = try c.getFn(mod, "tf_ml5_bf16_gemm_batch_f32out"),
+             .router_topk = try c.getFn(mod, "tf_ml5_router_topk"),
+-            .mxfp4_moe_w1_vec = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_vec"),
+-            .mxfp4_moe_w2_vec = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_vec"),
++            .nvfp4_moe_w1_vec = try c.getFn(mod, "tf_ml5_nvfp4_moe_w1_vec"),
++            .nvfp4_moe_w2_vec = try c.getFn(mod, "tf_ml5_nvfp4_moe_w2_vec"),
+             .moe_build_tiles = try c.getFn(mod, "tf_ml5_moe_build_tiles"),
+-            .mxfp4_moe_w1_tc = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_tc"),
+-            .mxfp4_moe_w2_tc = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_tc"),
++            .nvfp4_moe_w1_tc = try c.getFn(mod, "tf_ml5_nvfp4_moe_w1_tc"),
++            .nvfp4_moe_w2_tc = try c.getFn(mod, "tf_ml5_nvfp4_moe_w2_tc"),
+             .gdp_chain_fused = try c.getFn(mod, "tf_ml5_gdp_chain_fused"),
+             .gdp_conv1d_silu_prefill = try c.getFn(mod, "tf_ml5_gdp_conv1d_silu_prefill"),
+             .gdp_conv1d_save_state = try c.getFn(mod, "tf_ml5_gdp_conv1d_save_state"),
+@@ -160,6 +160,8 @@ pub const MoeWeights = struct {
+     shared_w2: Fp8Linear = .{},
+     w1_codes: CUdeviceptr = 0,
+     w1_scales: CUdeviceptr = 0,
++    w1_global: CUdeviceptr = 0,
++    w2_global: CUdeviceptr = 0,
+     w2_codes: CUdeviceptr = 0,
+     w2_scales: CUdeviceptr = 0,
+ };
+@@ -195,26 +197,43 @@ pub const MqaPool = struct {
+
+ pub const Target = union(enum) {
+     alloc_into: *CUdeviceptr,
+-    copy_at: CUdeviceptr,
++    expert: struct { dst: CUdeviceptr, size: usize, kind: enum { codes, scales, global } },
+     index_bf16: struct { dst: *CUdeviceptr, rows: usize, cols: usize },
+     quant_fp8: *Fp8Linear,
+ };
+
++// sojufx NVFP4 stores two identical E4M3 scales per original 32 values.
++// Validate every pair before sharing its byte. Keep the FP32 multiplier per matrix.
++pub fn expertTarget(cfg: *const config_mod.Config, m: *const MoeWeights, name: []const u8) ?Target {
++    const rest = name["experts.".len..];
++    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
++    const e = std.fmt.parseInt(usize, rest[0..dot], 10) catch return null;
++    if (e >= cfg.moe.num_experts) return null;
++    const field = rest[dot + 1 ..];
++    const w1 = std.mem.startsWith(u8, field, "w1.");
++    if (!w1 and !std.mem.startsWith(u8, field, "w2.")) return null;
++    const n = @as(usize, cfg.moe.expert_hidden_dim) * cfg.moe.expert_latent_dim;
++    if (std.mem.eql(u8, field[3..], "weight")) return .{ .expert = .{
++        .dst = (if (w1) m.w1_codes else m.w2_codes) + e * (n / 2),
++        .size = n / 2,
++        .kind = .codes,
++    } };
++    if (std.mem.eql(u8, field[3..], "weight_scale")) return .{ .expert = .{
++        .dst = (if (w1) m.w1_scales else m.w2_scales) + e * (n / 32),
++        .size = n / 16,
++        .kind = .scales,
++    } };
++    if (std.mem.eql(u8, field[3..], "weight_scale_2")) return .{ .expert = .{
++        .dst = (if (w1) m.w1_global else m.w2_global) + e * 4,
++        .size = 4,
++        .kind = .global,
++    } };
++    return null;
++}
++
+ pub fn resolveLayerTarget(cfg: *const config_mod.Config, l: *LayerWeights, sub: []const u8) ?Target {
+     if (std.mem.endsWith(u8, sub, ".qscale_weight")) return null;
+-    if (std.mem.startsWith(u8, sub, "experts.")) {
+-        const erest = sub["experts.".len..];
+-        const edot = std.mem.indexOfScalar(u8, erest, '.') orelse return null;
+-        const e = std.fmt.parseInt(usize, erest[0..edot], 10) catch return null;
+-        const esub = erest[edot + 1 ..];
+-        const hidden_e: usize = cfg.moe.expert_hidden_dim;
+-        const latent: usize = cfg.moe.expert_latent_dim;
+-        if (std.mem.eql(u8, esub, "w1.weight")) return .{ .copy_at = l.moe.w1_codes + e * hidden_e * (latent / 2) };
+-        if (std.mem.eql(u8, esub, "w1.weight_scale")) return .{ .copy_at = l.moe.w1_scales + e * hidden_e * (latent / 32) };
+-        if (std.mem.eql(u8, esub, "w2.weight")) return .{ .copy_at = l.moe.w2_codes + e * latent * (hidden_e / 2) };
+-        if (std.mem.eql(u8, esub, "w2.weight_scale")) return .{ .copy_at = l.moe.w2_scales + e * latent * (hidden_e / 32) };
+-        return null;
+-    }
++    if (std.mem.startsWith(u8, sub, "experts.")) return expertTarget(cfg, &l.moe, sub);
+
+     if (std.mem.eql(u8, sub, "attention_norm.weight")) return .{ .alloc_into = &l.attn_norm };
+     if (std.mem.eql(u8, sub, "attention_connection.reader.read_logit")) return .{ .alloc_into = &l.attn_conn.read_logit };
+@@ -366,6 +385,9 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+     var gpu_stage_cap: usize = 0;
+     defer if (gpu_stage != 0) eng.cuda.free(gpu_stage);
+
++    var codes: usize = 0;
++    var scales: usize = 0;
++    var globals: usize = 0;
+     var sit = shard_set.keyIterator();
+     while (sit.next()) |shard_name_ptr| {
+         const spath = try std.fs.path.join(eng.a, &.{ dir, shard_name_ptr.* });
+@@ -421,7 +443,33 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+                     try eng.cuda.htod(gpu, stage[0..nbytes]);
+                     slot_ptr.* = gpu;
+                 },
+-                .copy_at => |dst_ptr| try eng.cuda.htod(dst_ptr, stage[0..nbytes]),
++                .expert => |t| {
++                    const dtype = obj.get("dtype").?.string;
++                    if (nbytes != t.size) return error.BadNvfp4Size;
++                    switch (t.kind) {
++                        .codes => {
++                            if (!std.mem.eql(u8, dtype, "U8")) return error.BadNvfp4Codes;
++                            codes += 1;
++                        },
++                        .scales => {
++                            if (!std.mem.eql(u8, dtype, "F8_E4M3")) return error.BadNvfp4Scales;
++                            for (0..nbytes / 2) |i| {
++                                const scale = stage[2 * i];
++                                if (scale != stage[2 * i + 1] or scale >= 0x7f)
++                                    return error.UnsupportedNvfp4ScalePair;
++                                stage[i] = scale;
++                            }
++                            scales += 1;
++                        },
++                        .global => {
++                            if (!std.mem.eql(u8, dtype, "F32")) return error.BadNvfp4Global;
++                            const factor: f32 = @bitCast(std.mem.readInt(u32, stage[0..4], .little));
++                            if (!std.math.isFinite(factor) or factor <= 0) return error.BadNvfp4Global;
++                            globals += 1;
++                        },
++                    }
++                    try eng.cuda.htod(t.dst, stage[0..if (t.kind == .scales) nbytes / 2 else nbytes]);
++                },
+                 .quant_fp8 => |lin_ptr| {
+                     const shape = obj.get("shape").?.array.items;
+                     const N: i32 = @intCast(shape[0].integer);
+@@ -446,6 +494,10 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+             }
+         }
+     }
++    const expected = (eng.cfg.countKind(.moe) + 1) * eng.cfg.moe.num_experts * 2;
++    if (codes != expected or scales != expected or globals != expected)
++        return error.IncompleteNvfp4Experts;
++    std.debug.print("NVFP4: {d} expert matrices including MTP, paired E4M3 scales verified, FP8 trunk and head\n", .{codes});
+ }
+
+ pub fn launchSampleTopp(
+@@ -688,6 +740,7 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             var px = self.latent_in;
+             var pc = m.w1_codes;
+             var ps = m.w1_scales;
++            var pg = m.w1_global;
+             var pst = self.moe_sorted_tok;
+             var pss = self.moe_sorted_slot;
+             var pte = self.moe_tile_expert;
+@@ -700,13 +753,14 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             var pk = latent;
+             var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
+             var pinv: f32 = 1.0 / psc;
+-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
+-            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_tc, .{ @intCast(@divTrunc(hidden_e + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
++            var args = [_]?*anyopaque{ &px, &pc, &ps, &pg, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
++            try self.cuda.launchOn(self.stream, self.k.nvfp4_moe_w1_tc, .{ @intCast(@divTrunc(hidden_e + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
+         }
+         {
+             var px = self.moe_inter;
+             var pc = m.w2_codes;
+             var ps = m.w2_scales;
++            var pg = m.w2_global;
+             var pst = self.moe_sorted_tok;
+             var pss = self.moe_sorted_slot;
+             var pte = self.moe_tile_expert;
+@@ -718,8 +772,8 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             var ptk = topk;
+             var pn = latent;
+             var pk = hidden_e;
+-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
+-            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_tc, .{ @intCast(@divTrunc(latent + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
++            var args = [_]?*anyopaque{ &px, &pc, &ps, &pg, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
++            try self.cuda.launchOn(self.stream, self.k.nvfp4_moe_w2_tc, .{ @intCast(@divTrunc(latent + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
+         }
+         {
+             var pin = self.latent_out_f32;
+@@ -734,6 +788,7 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             var px = self.latent_in;
+             var pc = m.w1_codes;
+             var ps = m.w1_scales;
++            var pg = m.w1_global;
+             var pids = self.top_ids;
+             var po = self.moe_inter;
+             var pB = B;
+@@ -742,13 +797,14 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             var pk = latent;
+             var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
+             var pinv: f32 = 1.0 / psc;
+-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &po, &pB, &ptk, &pn, &pk, &psc, &pinv };
+-            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_vec, .{ @intCast(@divTrunc(hidden_e + 3, 4)), @intCast(topk), @intCast(B) }, .{ 128, 1, 1 }, 0, &args);
++            var args = [_]?*anyopaque{ &px, &pc, &ps, &pg, &pids, &po, &pB, &ptk, &pn, &pk, &psc, &pinv };
++            try self.cuda.launchOn(self.stream, self.k.nvfp4_moe_w1_vec, .{ @intCast(@divTrunc(hidden_e + 3, 4)), @intCast(topk), @intCast(B) }, .{ 128, 1, 1 }, 0, &args);
+         }
+         {
+             var px = self.moe_inter;
+             var pc = m.w2_codes;
+             var ps = m.w2_scales;
++            var pg = m.w2_global;
+             var pids = self.top_ids;
+             var pwts = self.top_weights;
+             var po = self.latent_out;
+@@ -756,8 +812,8 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             var pn = latent;
+             var pk = hidden_e;
+             var ptk = topk;
+-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &pwts, &po, &pB, &pn, &pk, &ptk };
+-            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_vec, .{ @intCast(@divTrunc(latent + 3, 4)), @intCast(B), 1 }, .{ 128, 1, 1 }, 0, &args);
++            var args = [_]?*anyopaque{ &px, &pc, &ps, &pg, &pids, &pwts, &po, &pB, &pn, &pk, &ptk };
++            try self.cuda.launchOn(self.stream, self.k.nvfp4_moe_w2_vec, .{ @intCast(@divTrunc(latent + 3, 4)), @intCast(B), 1 }, .{ 128, 1, 1 }, 0, &args);
+         }
+     }
+     {
