@@ -17,9 +17,9 @@ case "${1:-}" in
   status)
     if [[ "$BACKEND" == "tensorfold" ]]; then
       if [[ -f "$TENSORFOLD_PID_FILE" ]] && kill -0 "$(cat "$TENSORFOLD_PID_FILE")" 2>/dev/null; then
-        echo "ml5_server running (pid $(cat "$TENSORFOLD_PID_FILE"))"
+        echo "tensorfold-mistral5 running (pid $(cat "$TENSORFOLD_PID_FILE"))"
       else
-        echo "ml5_server not running"
+        echo "tensorfold-mistral5 not running"
       fi
     else
       docker ps -a --filter "name=^/${CONTAINER_NAME}$" --format "table {{.Names}}\t{{.Status}}"
@@ -47,7 +47,7 @@ fi
 
 if (( ! DRY )); then
   if [[ "$BACKEND" == "tensorfold" ]]; then
-    if [[ ! -x "$TENSORFOLD_BIN_DIR/ml5_server" || ! -f "$TENSORFOLD_BIN_DIR/mistral5_ops.cubin" || ! -f "$MODEL_DIR/params.json" ]]; then
+    if [[ ! -x "$TENSORFOLD_BIN_DIR/tensorfold-mistral5" || ! -f "$TENSORFOLD_BIN_DIR/mistral5_ops.cubin" || ! -f "$MODEL_DIR/params.json" ]]; then
       ./scripts/prepare-tensorfold.sh
     fi
   else
@@ -74,7 +74,7 @@ if (( ! DRY )) && [[ "$DROP_CACHES" == "1" ]]; then
 fi
 
 if [[ "$BACKEND" == "tensorfold" ]]; then
-  TF_CMD=("$TENSORFOLD_BIN_DIR/ml5_server" "$MODEL_DIR" "$TENSORFOLD_BIN_DIR/mistral5_ops.cubin" "$PORT" "$CONTEXT" "$SLOTS")
+  TF_CMD=("$TENSORFOLD_BIN_DIR/tensorfold-mistral5" "$MODEL_DIR" "$TENSORFOLD_BIN_DIR/mistral5_ops.cubin" "$PORT" "$CONTEXT" "$SLOTS")
   if (( DRY )); then
     printf '%q ' "${TF_CMD[@]}"
     echo ""

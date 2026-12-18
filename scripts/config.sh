@@ -37,13 +37,13 @@ HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 API_KEY="${API_KEY:-}"
 
-# Backend: "tensorfold" (native Zig+CUDA, 20s startup, 26-31 tok/s 1x / 72-73 tok/s 4x) or "vllm"
+# Backend: "tensorfold" (native Zig+CUDA, 20s startup, 24-31 tok/s 1x / 58-71 tok/s 4x, ~105 tok/s prefill) or "vllm"
 BACKEND="${BACKEND:-tensorfold}"
 TENSORFOLD_REPO="${TENSORFOLD_REPO:-https://github.com/davidkinnes/TensorFold.git}"
 TENSORFOLD_BRANCH="${TENSORFOLD_BRANCH:-feat/mistral5}"
 TENSORFOLD_BIN_DIR="${TENSORFOLD_BIN_DIR:-$CACHE_DIR/tensorfold-bin}"
-TENSORFOLD_PID_FILE="${TENSORFOLD_PID_FILE:-$STATE_DIR/ml5_server.pid}"
-TENSORFOLD_LOG_FILE="${TENSORFOLD_LOG_FILE:-$STATE_DIR/ml5_server.log}"
+TENSORFOLD_PID_FILE="${TENSORFOLD_PID_FILE:-$STATE_DIR/tensorfold-mistral5.pid}"
+TENSORFOLD_LOG_FILE="${TENSORFOLD_LOG_FILE:-$STATE_DIR/tensorfold-mistral5.log}"
 
 # Serving defaults (DGX Spark GB10 sm_121)
 CONTEXT="${CONTEXT:-524288}"

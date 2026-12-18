@@ -13,7 +13,7 @@
 
 Self-contained recipe for serving **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (Mistral 5 Nano Preview: 95.2B total / 6.7B active MoE, native MXFP4, 3-token MTP, 512K × 8 slots default / 1M max) on a **single NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory)** with your choice of two backends:
 
-1. **`BACKEND=tensorfold` (default, fastest on GB10):** Native Zig + `sm_121` CUDA engine ([`davidkinnes/TensorFold`](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5)) with load-time FP8 linear quantization, fused register-resident GDP chain, fused LM-head argmax, adaptive **MTP-3 + batched `M=B` CUDA Graphs**, FP8 KV cache (**512K × 8 slots in ~76 GiB total RAM**), **~20 s cold start**, and SparkDash-compatible `/health` + `/metrics`.
+1. **`BACKEND=tensorfold` (default; fastest ×1–×2 decode and cold start, slow prefill — see [Prefill](#prefill-prompt-processing)):** Native Zig + `sm_121` CUDA engine ([`davidkinnes/TensorFold`](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5)) with load-time FP8 linear quantization, fused register-resident GDP chain, fused LM-head argmax, adaptive **MTP-3 + batched `M=B` CUDA Graphs**, FP8 KV cache (**512K × 8 slots in ~76 GiB total RAM**), **~20 s cold start**, and upstream-TensorFold-shaped `/health`, `/v1/load` and `/metrics` telemetry (live decode and prefill tok/s).
 2. **`BACKEND=vllm`:** Mistral's official vLLM fork with our 1-line `sm_121` Humming MXFP4 patch (Docker, tool calling, `/v1/responses`).
 
 > Inspired by [Mia's AI Lab](https://mia-ai.net/) DGX Spark recipes.
@@ -32,23 +32,49 @@ Self-contained recipe for serving **`mistralai/NemoChonk-Nano-95B-A7B-Preview`**
 
 ## Measured Performance
 
-Measured on **1× NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver `580.178.04`, CUDA `13.0`, `123 GiB` usable RAM)** — `524,288` context × `8` slots, 256 completion tokens per stream (streaming SSE):
+Measured on **1× NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver `580.178.04`, CUDA `13.0`, `123 GiB` usable RAM)** — `524,288` context × `8` slots, 256 completion tokens per stream (streaming SSE), with `scripts/parity_bench.py`. TensorFold is [`davidkinnes/TensorFold@feat/mistral5`](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5), the build `./start.sh` compiles; its greedy output matches the vLLM reference token for token single-stream.
 
-### Decode Throughput — Code (`tensorfold` vs. `vllm`)
+### Decode Throughput — Sampled Code (`temperature=1.0`, `min_p=0.005`)
 
-| Concurrency | TensorFold (Adaptive MTP-3 + M=B) | TensorFold Avg TTFT | vLLM (MTP-3 + Humming) | vLLM Avg TTFT | Speedup |
-|---:|---:|---:|---:|---:|---:|
-| **×1** | **30.7 tok/s** (`29.7` agg) | **328 ms** | 19.0 tok/s | 1,020 ms | **+62% faster, 3.1× lower TTFT** |
-| **×2** | **45.8 tok/s** (`24.0`/stream) | **553 ms** | 32.6 tok/s | 794 ms | **+40% faster** |
-| **×4** | **72.0 tok/s** (`19.4`/stream) | **1,071 ms** | 57.1 tok/s | 1,536 ms | **+26% faster** |
+| Concurrency | TensorFold aggregate | TensorFold per stream | TensorFold TTFT | vLLM aggregate | vLLM per stream | vLLM TTFT |
+|---:|---:|---:|---:|---:|---:|---:|
+| **×1** | **24.1 tok/s** | 24.7 tok/s | **311 ms** | 20.4 tok/s | 21.2 tok/s | 518 ms |
+| **×2** | **41.9 tok/s** | 21.9 tok/s | **575 ms** | 40.5 tok/s | 21.6 tok/s | 659 ms |
+| **×4** | 58.4 tok/s | 15.5 tok/s | 1,115 ms | **66.7 tok/s** | 18.4 tok/s | 1,081 ms |
 
-### Decode Throughput — Prose (`tensorfold` vs. `vllm`)
+### Decode Throughput — Sampled Prose (`temperature=1.0`, `min_p=0.005`)
 
-| Concurrency | TensorFold (Adaptive MTP-3 + M=B) | TensorFold Avg TTFT | vLLM (MTP-3 + Humming) | vLLM Avg TTFT | Speedup |
-|---:|---:|---:|---:|---:|---:|
-| **×1** | **26.6 tok/s** (`25.9` agg) | **297 ms** | 16.8 tok/s | 592 ms | **+58% faster, 2.0× lower TTFT** |
-| **×2** | **46.6 tok/s** (`24.2`/stream) | **451 ms** | 29.7 tok/s | 801 ms | **+57% faster, 1.8× lower TTFT** |
-| **×4** | **73.0 tok/s** (`19.4`/stream) | **872 ms** | 52.9 tok/s | 1,199 ms | **+38% faster, 1.4× lower TTFT** |
+| Concurrency | TensorFold aggregate | TensorFold per stream | TensorFold TTFT | vLLM aggregate | vLLM per stream | vLLM TTFT |
+|---:|---:|---:|---:|---:|---:|---:|
+| **×1** | **24.0 tok/s** | 24.7 tok/s | **318 ms** | 13.6 tok/s | 17.4 tok/s | 4,213 ms |
+| **×2** | **41.8 tok/s** | 21.9 tok/s | **593 ms** | 33.9 tok/s | 18.0 tok/s | 668 ms |
+| **×4** | 58.4 tok/s | 15.6 tok/s | 1,153 ms | **59.4 tok/s** | 16.3 tok/s | 1,055 ms |
+
+### Decode Throughput — Greedy Code (`temperature=0`)
+
+| Concurrency | TensorFold aggregate | TensorFold per stream | TensorFold TTFT | vLLM aggregate | vLLM per stream | vLLM TTFT |
+|---:|---:|---:|---:|---:|---:|---:|
+| **×1** | **30.7 tok/s** | 31.8 tok/s | **340 ms** | 23.6 tok/s | 24.6 tok/s | 446 ms |
+| **×2** | **45.5 tok/s** | 23.9 tok/s | **571 ms** | 43.2 tok/s | 22.9 tok/s | 684 ms |
+| **×4** | 71.3 tok/s | 19.2 tok/s | 1,111 ms | **74.0 tok/s** | 21.5 tok/s | 1,040 ms |
+
+### Prefill (Prompt Processing)
+
+| Prompt | TensorFold prefill | TensorFold TTFT | vLLM prefill | vLLM TTFT |
+|---|---:|---:|---:|---:|
+| **Cold 2K** (2,361 tok) | 110.5 tok/s | 21.4 s | **1,774.8 tok/s** | **1.3 s** |
+| **Cold 8K** (9,529 tok) | 104.7 tok/s | 91.0 s | **2,689.1 tok/s** | **3.5 s** |
+| **8K, turn 2** (9,554 tok, prefix already seen) | 104.7 tok/s | 91.3 s | **11,060.3 tok/s** | **0.9 s** |
+| **Cold 16K** (19,105 tok) | 104.1 tok/s | 183.6 s | **4,084.9 tok/s** | **4.7 s** |
+
+> **Pick the backend by prompt length.** The TensorFold backend decodes faster at ×1–×2 and starts in ~20 s, but this build prefills one token at a time (~105 tok/s) and keeps no prompt prefix between requests, so long prompts and multi-turn agent sessions are far faster on `BACKEND=vllm`. Batched prefill and prefix reuse for TensorFold are in progress and not yet in the branch.
+
+Reproduce:
+
+```bash
+python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1          # decode ×1/×2/×4 + prefill
+python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1 --skip-prefill
+```
 
 ### Startup & Footprint (`524,288` Context × `8` Slots)
 
@@ -56,7 +82,7 @@ Measured on **1× NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver 
 |---|---:|---:|
 | **Cold startup** | **~20 s** | ~3 min (first boot ~5–6 min) |
 | **System RAM used** | **76 GiB** (`46 GiB` free) | 108 GiB (`13 GiB` free) |
-| **SparkDash telemetry** | `/v1/models` (`owned_by: tensorfold`), `/health`, `/metrics` | `/v1/models`, `/metrics` |
+| **Telemetry** | `/v1/models` (`owned_by: tensorfold`), `/health` (live decode + prefill tok/s), `/v1/load`, `/metrics` — see [Live Telemetry](#4-live-telemetry-backendtensorfold) | `/v1/models`, `/metrics` |
 
 ---
 
@@ -109,11 +135,31 @@ curl http://127.0.0.1:8888/v1/chat/completions \
   }'
 ```
 
-Reproduce the benchmark table above:
+A shorter decode-only benchmark:
 
 ```bash
 python3 scripts/bench.py --url http://127.0.0.1:8888/v1 --streams 1,2,4
 ```
+
+### 4. Live Telemetry (`BACKEND=tensorfold`)
+
+The server reports decode and prefill throughput the way upstream TensorFold (`tensorfold-native`) does, so SparkDash and any Prometheus scraper read it without an adapter. The process is named `tensorfold-mistral5`, which is what `nvidia-smi` and SparkDash show as the engine.
+
+| Endpoint | What it reports |
+|---|---|
+| `GET /health` → `live` | `decode_tokens_per_second`: tokens landed in the last **2 s** ÷ 2 (drops to `0` two seconds after the last token). `prefill_tokens_per_second`: computed (cache-restored tokens excluded) prompt tokens ÷ prompt-pass seconds of the last finished prefill, shown for 2 s. Also `connections`, `waiting`, `max_batch_size`, `streams`, `pool_tokens`. |
+| `GET /v1/load` | `lanes`, `running`, `waiting`, `requests_started`, `tokens.{prefill_compute,prefill_cache,decode}` and `busy_us.{prefill,decode}` — counted as the work happens. |
+| `GET /metrics` | Prometheus text, `tensorfold:` prefix. Finished-request totals: `prompt_tokens_total`, `prompt_tokens_cached_total`, `generation_tokens_total`, and `_sum`/`_count` pairs for `request_prefill_seconds`, `request_decode_seconds`, `request_time_per_output_token_seconds`, `time_to_first_token_seconds`, `request_latency_seconds`. Live: `lanes`, `requests_running`, `requests_waiting`, `generation_tokens_running`, `decode_rounds_total`, `scheduler_tokens_total{mode=…}`, `prefill_busy_seconds_total`, `mtp_drafted_total`, `mtp_accepted_total`. |
+
+```bash
+curl -s http://127.0.0.1:8888/health | python3 -c 'import json,sys; print(json.load(sys.stdin)["live"])'
+# {'connections': 1, 'waiting': 0, 'decode_tokens_per_second': 24.5, 'prefill_tokens_per_second': 0.0}
+```
+
+Average rates over any interval come from differencing two `/metrics` scrapes:
+
+- **Completed decode tok/s per stream** = Δ`request_time_per_output_token_seconds_count` ÷ Δ`request_time_per_output_token_seconds_sum`
+- **Completed prefill tok/s (computed)** = (Δ`prompt_tokens_total` − Δ`prompt_tokens_cached_total`) ÷ Δ`request_prefill_seconds_sum`
 
 ---
 

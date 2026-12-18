@@ -10,7 +10,7 @@ FORCE=0
 if [[ "$BACKEND" == "tensorfold" ]]; then
   if [[ -f "$TENSORFOLD_PID_FILE" ]] && kill -0 "$(cat "$TENSORFOLD_PID_FILE")" 2>/dev/null; then
     pid="$(cat "$TENSORFOLD_PID_FILE")"
-    log "Stopping TensorFold ml5_server (pid $pid)"
+    log "Stopping TensorFold tensorfold-mistral5 (pid $pid)"
     kill "$pid" 2>/dev/null || true
     for _ in $(seq 1 15); do
       kill -0 "$pid" 2>/dev/null || break
@@ -18,10 +18,10 @@ if [[ "$BACKEND" == "tensorfold" ]]; then
     done
     kill -9 "$pid" 2>/dev/null || true
     rm -f "$TENSORFOLD_PID_FILE"
-    log "Stopped ml5_server"
+    log "Stopped tensorfold-mistral5"
   else
     rm -f "$TENSORFOLD_PID_FILE"
-    log "ml5_server is not running"
+    log "tensorfold-mistral5 is not running"
   fi
   exit 0
 fi

@@ -37,14 +37,14 @@ log "Compiling Mistral 5 sm_121 CUDA kernels (mistral5_ops.cubin)"
   "$TF_DIR/zig/kernels/cuda/mistral5_ops.cu" \
   -o "$TF_BIN_DIR/mistral5_ops.cubin"
 
-log "Compiling ml5_server (Zig ReleaseFast)"
+log "Compiling tensorfold-mistral5 (Zig ReleaseFast)"
 (
   cd "$TF_DIR"
   "$ZIG" build-exe -O ReleaseFast -lc \
     --dep tekken \
     -Mroot=zig/src/families/mistral5/server.zig \
     -Mtekken=zig/src/core/tokenizer/tekken.zig \
-    -femit-bin="$TF_BIN_DIR/ml5_server"
+    -femit-bin="$TF_BIN_DIR/tensorfold-mistral5"
 )
 
 if [[ ! -f "$MODEL_DIR/params.json" ]]; then
@@ -53,4 +53,4 @@ if [[ ! -f "$MODEL_DIR/params.json" ]]; then
   python3 -c "from huggingface_hub import snapshot_download; snapshot_download('$MODEL_ID', local_dir='$MODEL_DIR')"
 fi
 
-log "TensorFold Mistral 5 ready: $TF_BIN_DIR/ml5_server"
+log "TensorFold Mistral 5 ready: $TF_BIN_DIR/tensorfold-mistral5"
