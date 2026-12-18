@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 365" width="1200" height="365" role="img" aria-labelledby="title desc">
   <title id="title">Mistral 5 Nano on one DGX Spark</title>
-  <desc id="desc">TensorFold with NVFP4 experts, FP8 trunk and head, 1M context and six slots. Greedy code 40.99 tokens per second, six streams 117.29 aggregate, cold prefill 1,220 tokens per second and repeat latency 85.87 milliseconds.</desc>
+  <desc id="desc">TensorFold with NVFP4 experts, FP8 trunk and head, 1M context and six slots. Greedy code 39.72 tokens per second, six streams 116.66 aggregate, cold prefill 2,347 tokens per second and repeat latency 86.54 milliseconds.</desc>
   <defs>
     <linearGradient id="back" x2="1" y2=".45">
       <stop stop-color="#101622"/><stop offset="1" stop-color="#142831"/>
@@ -42,22 +42,22 @@
       <path d="M48 196H1152 M315 226V328 M601 226V328 M895 226V328" stroke="#445562"/>
       <g transform="translate(48,0)">
         <text y="238" fill="#dae5ec" font-size="21">Greedy code</text>
-        <text y="292" fill="#baf78a" font-size="49" font-weight="700">40.99</text>
+        <text y="292" fill="#baf78a" font-size="49" font-weight="700">39.72</text>
         <text y="328" fill="#abbfc9" font-size="19">1 stream · tok/s</text>
       </g>
       <g transform="translate(348,0)">
         <text y="238" fill="#dae5ec" font-size="21">Greedy code</text>
-        <text y="292" fill="#baf78a" font-size="49" font-weight="700">117.29</text>
+        <text y="292" fill="#baf78a" font-size="49" font-weight="700">116.66</text>
         <text y="328" fill="#abbfc9" font-size="19">6 streams · total tok/s</text>
       </g>
       <g transform="translate(634,0)">
         <text y="238" fill="#dae5ec" font-size="21">Cold prefill</text>
-        <text y="292" fill="#baf78a" font-size="49" font-weight="700">1,220</text>
+        <text y="292" fill="#baf78a" font-size="49" font-weight="700">2,347</text>
         <text y="328" fill="#abbfc9" font-size="19">19,105 tokens · tok/s</text>
       </g>
       <g transform="translate(929,0)">
         <text y="238" fill="#dae5ec" font-size="21">Cached TTFT</text>
-        <text y="292" fill="#baf78a" font-size="49" font-weight="700">85.87</text>
+        <text y="292" fill="#baf78a" font-size="49" font-weight="700">86.54</text>
         <text y="328" fill="#abbfc9" font-size="19">9,529 tokens · ms</text>
       </g>
     </g>

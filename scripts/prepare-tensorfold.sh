@@ -44,6 +44,7 @@ if [[ "${TENSORFOLD_GB10_PATCH:-1}" == 1 ]]; then
   log "Applying GB10 optimizations to TensorFold $revision"
   (cd "$stage" && git apply -) < patches/0002-tensorfold-gb10.patch
   (cd "$stage" && git apply -) < patches/0003-tensorfold-prefill.patch
+  (cd "$stage" && git apply -) < patches/0005-tensorfold-dsa-tc.patch
   if [[ "$MODEL_VARIANT" == nvfp4 ]]; then
     log "Applying NVFP4 expert support for target and MTP layers"
     (cd "$stage" && git apply -) < patches/0004-tensorfold-nvfp4.patch

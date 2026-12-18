@@ -1,7 +1,7 @@
 <h1 align="center">Mistral 5 Nano (NemoChonk 95B-A7B) on one DGX Spark</h1>
 
 <p align="center">
-  <img src="assets/banner-gb10-14c5598f.svg" alt="TensorFold NVFP4 on one DGX Spark with six slots. Greedy code 40.99 tok/s, six streams 117.29 tok/s total, cold prefill 1,220 tok/s at 19,105 tokens and repeat latency 85.87 ms." width="100%" />
+  <img src="assets/banner-gb10-3867ae72.svg" alt="TensorFold NVFP4 on one DGX Spark with six slots and Tensor Core learned DSA. Greedy code 39.72 tok/s, six streams 116.66 tok/s total, cold prefill 2,347 tok/s at 19,105 tokens and repeat latency 86.54 ms." width="100%" />
 </p>
 
 <p align="center">
@@ -37,7 +37,29 @@ TensorFold unpacks the experts in its vector decode and BF16 Tensor Core prefill
 
 Measured on one DGX Spark (GB10 `sm_121`, driver `580.178.04`, CUDA 13.0, 123 GiB usable RAM).
 
-### TensorFold with learned attention
+### TensorFold with Tensor Core learned attention
+
+[Patch 0005](patches/0005-tensorfold-dsa-tc.patch) replaces the scalar learned-DSA index scoring and scalar tiled sparse-MQA fallback during prefill with BF16 Tensor Core MMA kernels (`tf_ml5_index_scores_tc` and `tf_ml5_sparse_mqa_indexed_tc`). Across three fresh restarts on NVFP4 (1,048,576 tokens, six slots, learned DSA enabled), cold prefill nearly doubled while preserving bit-exact sparse-MQA output and exact needle retrieval through 128K tokens:
+
+| Workload | Before (scalar DSA) | After (Tensor Core DSA, 3-run median) | Change |
+|---|---:|---:|---:|
+| Cold prefill, 2,361 tokens | 1,535.5 tok/s | **2,185.8 tok/s** (1,161 ms TTFT) | **+42.4%** |
+| Cold prefill, 9,529 tokens | 1,286.1 tok/s | **2,299.5 tok/s** (4,226 ms TTFT) | **+78.8%** |
+| Cold prefill, 19,105 tokens | 1,220.2 tok/s | **2,347.0 tok/s** (8,224 ms TTFT) | **+92.3%** |
+| Edited prompt, 9,530 tokens (8K cached) | 1,399.91 ms TTFT | **839.16 ms TTFT** (1,769.0 tok/s) | **−40.1% TTFT** |
+| Exact repeat, 9,529 tokens | 85.87 ms TTFT | **86.54 ms TTFT** | +0.8% |
+| Greedy code, 1 × 256 | 40.99 tok/s | **39.72 tok/s** | −3.1% |
+| Greedy code, 6 × 128, aggregate | 117.29 tok/s | **116.66 tok/s** | −0.5% |
+
+Long-context needle retrieval with learned DSA enabled (single pass per length, wall-clock throughput):
+
+| Context | Prompt tokens | Wall time | Throughput | Recall |
+|---|---:|---:|---:|---|
+| 32K | 32,335 | 14.91 s | **2,168.0 tok/s** | Exact match (`COBALT-3819`) |
+| 64K | 64,635 | 28.90 s | **2,236.7 tok/s** | Exact match (`AMBER-9042`) |
+| 128K | 129,236 | 61.70 s | **2,094.4 tok/s** | Exact match (`QUARTZ-5174`) |
+
+### TensorFold with learned attention (pre-patch 0005 baseline)
 
 **NVFP4 and MXFP4 performed similarly on TensorFold.** Greedy code reached 40.99 tok/s on the new default and 41.23 tok/s on the original. All six slots together delivered 117.29 tok/s on NVFP4. One run per checkpoint is insufficient to establish a speed advantage.
 
