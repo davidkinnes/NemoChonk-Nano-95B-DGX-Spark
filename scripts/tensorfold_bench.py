@@ -16,7 +16,7 @@ def load(url):
         return json.load(r)
 
 
-def stream(url, messages, limit, temperature, top_p=1.0):
+def stream(url, messages, limit, temperature, top_p=0.95):
     data = dict(model="NemoChonk-Nano-95B-A7B-Preview", messages=messages,
                 temperature=temperature, min_p=0.005 if temperature else 0.0,
                 max_tokens=limit, stream=True, stream_options={"include_usage": True})

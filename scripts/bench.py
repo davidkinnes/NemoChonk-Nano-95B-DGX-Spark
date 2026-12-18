@@ -26,7 +26,7 @@ def run_one(url: str, model: str, prompt: str, max_tokens: int, effort: str, api
             "messages": [{"role": "user", "content": prompt}],
             "reasoning_effort": effort,
             "temperature": 1.0,
-            "top_p": 1.0,
+            "top_p": 0.95,
             "min_p": 0.005,
             "max_tokens": max_tokens,
             "stream": True,

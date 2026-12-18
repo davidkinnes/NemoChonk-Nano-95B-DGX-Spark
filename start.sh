@@ -165,7 +165,7 @@ AUTH_HEADER=()
 REPLY="$(curl -fsS -m 120 "${URL}/v1/chat/completions" \
   -H "Content-Type: application/json" \
   "${AUTH_HEADER[@]}" \
-  -d "{\"model\":\"${SERVED_NAME}\",\"messages\":[{\"role\":\"user\",\"content\":\"How many primes are there below 100? Reply briefly.\"}],\"reasoning_effort\":\"low\",\"temperature\":1.0,\"top_p\":1.0,\"min_p\":0.005,\"max_tokens\":256}")"
+  -d "{\"model\":\"${SERVED_NAME}\",\"messages\":[{\"role\":\"user\",\"content\":\"How many primes are there below 100? Reply briefly.\"}],\"reasoning_effort\":\"low\",\"temperature\":1.0,\"top_p\":0.95,\"min_p\":0.005,\"max_tokens\":256}")"
 
 printf '%s' "$REPLY" | python3 -c '
 import json, sys

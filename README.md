@@ -1,7 +1,7 @@
 <h1 align="center">Mistral 5 Nano (NemoChonk 95B-A7B) on one DGX Spark</h1>
 
 <p align="center">
-  <img src="assets/banner-gb10-bb041239.png" alt="Mistral 5 Nano on one DGX Spark. Greedy code reached 41.68 tok/s on one stream and 95.90 tok/s across four. Cold prefill reached 2,520 tok/s on 19,105 tokens. Cached time to first token was 85.66 ms. Sampled code averaged 40.78 tok/s with top_p=1.0, up 17.3% from top_p=0.95." width="100%" />
+  <img src="assets/banner-gb10-04370d98.png" alt="Mistral 5 Nano on one DGX Spark. TensorFold achieved 41.68 tok/s for greedy code, 95.90 tok/s across four streams, 2,520 tok/s cold prefill on 19,105 tokens and 85.66 ms to first token on a repeated prompt." width="100%" />
 </p>
 
 <p align="center">
@@ -23,26 +23,6 @@ Serve [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-9
 ## Performance
 
 All figures are from one NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver `580.178.04`, CUDA `13.0`, 123 GiB usable RAM) serving a 524,288-token context across 8 slots. Throughput is in tokens per second.
-
-### Sampled code with MTP
-
-For single-stream sampled generation, set `top_p=1.0` to enable TensorFold’s three-token speculative decoding. Omitting `top_p` uses the server default of `0.95`, which skips MTP when `temperature > 0`. Greedy decoding already uses MTP on a single stream.
-
-On the same code prompt, changing this request setting increased mean decode speed from **34.77 to 40.78 tok/s (+17.3%)**. Both settings used the same server binary, `temperature=1.0` and `min_p=0.005`. Changing `top_p` also changes which tokens can be sampled, so the generated text can differ.
-
-| Comparison | Default `top_p=0.95` | `top_p=1.0` | Change |
-|---|---:|---:|---:|
-| First run | 34.96 tok/s | 38.99 tok/s | +11.5% |
-| Repeat | 34.58 tok/s | 42.56 tok/s | +23.1% |
-| All eight requests | 34.77 tok/s | **40.78 tok/s** | **+17.3%** |
-
-Each comparison used four 128-token completions in the order default, 1.0, 1.0, default. Rates exclude the first token. TensorFold accepted 288 of 675 drafts (42.7%) at `top_p=1.0` and drafted none at the default. The banner shows the mean across four requests per setting on this one prompt. See the [per-request measurements](benchmarks/gb10-sampled-mtp.json).
-
-Run the comparison against an idle TensorFold server with the following command.
-
-```bash
-python3 scripts/tensorfold_bench.py --compare-mtp --url http://127.0.0.1:8888/v1
-```
 
 ### Current TensorFold build
 
@@ -87,7 +67,7 @@ Both backends generated 256 completion tokens per stream over streaming SSE, mea
 
 #### Decode
 
-Aggregate throughput across all streams, and time to first token (TTFT). Sampled runs use `temperature=1.0`, `min_p=0.005`; greedy runs use `temperature=0`.
+Aggregate throughput across all streams and time to first token (TTFT). The historical sampled runs used `temperature=1.0`, `top_p=1.0` and `min_p=0.005`. Greedy runs used `temperature=0`.
 
 | Workload | Streams | TensorFold | TensorFold TTFT | vLLM | vLLM TTFT |
 |---|---:|---:|---:|---:|---:|
@@ -157,8 +137,8 @@ Existing installations need to rerun `scripts/prepare-tensorfold.sh` to rebuild.
 To reproduce the backend comparison, run this against either backend:
 
 ```bash
-python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1          # decode at 1, 2 and 4 streams, then prefill
-python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1 --skip-prefill
+python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1 --top-p 1.0  # reproduce historical table
+python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1 --skip-prefill  # current defaults
 ```
 
 ---
@@ -195,7 +175,7 @@ For the Docker backend, set `BACKEND=vllm` in `.env`. The first launch builds th
 
 ### 3. Query the Server
 
-Mistral recommends **`temperature=1.0`, `top_p=1.0`, `min_p=0.005`** and explicit `reasoning_effort` (`"low"`, `"high"`, or `"max"`):
+Use **`top_p=0.95`**, TensorFold’s default, for coding, structured output, tool calls and multi-step reasoning. With positive temperature, this setting uses standard sampling. Single-stream greedy decoding (`temperature=0`) still uses MTP.
 
 ```bash
 curl http://127.0.0.1:8888/v1/chat/completions \
@@ -205,7 +185,7 @@ curl http://127.0.0.1:8888/v1/chat/completions \
     "messages": [{"role": "user", "content": "How many primes are there below 100?"}],
     "reasoning_effort": "high",
     "temperature": 1.0,
-    "top_p": 1.0,
+    "top_p": 0.95,
     "min_p": 0.005
   }'
 ```

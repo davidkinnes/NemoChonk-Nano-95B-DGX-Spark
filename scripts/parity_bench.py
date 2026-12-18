@@ -113,15 +113,18 @@ def main() -> None:
     ap.add_argument("--url", default="http://127.0.0.1:30000/v1")
     ap.add_argument("--model", default="NemoChonk-Nano-95B-A7B-Preview")
     ap.add_argument("--max-tokens", type=int, default=256)
+    ap.add_argument("--top-p", type=float, default=0.95, help="Sampled decode top_p (default 0.95)")
     ap.add_argument("--skip-prefill", action="store_true")
     args = ap.parse_args()
+    if not 0 < args.top_p <= 1:
+        ap.error("--top-p must be in (0, 1]")
 
     print(f"=== PARITY BENCHMARK: {args.url} ===")
 
-    # 1. Sampled decode (Mistral recommended temp=1.0, top_p=1.0, min_p=0.005) at 1x, 2x, 4x
+    # 1. Sampled and greedy decode at 1x, 2x, 4x
     for label, prompt, temp, top_p, min_p in [
-        ("SAMPLED_PROSE (T=1.0,min_p=0.005)", PROSE_PROMPT, 1.0, 1.0, 0.005),
-        ("SAMPLED_CODE  (T=1.0,min_p=0.005)", CODE_PROMPT, 1.0, 1.0, 0.005),
+        (f"SAMPLED_PROSE (T=1.0,top_p={args.top_p},min_p=0.005)", PROSE_PROMPT, 1.0, args.top_p, 0.005),
+        (f"SAMPLED_CODE  (T=1.0,top_p={args.top_p},min_p=0.005)", CODE_PROMPT, 1.0, args.top_p, 0.005),
         ("GREEDY_CODE   (T=0.0)", CODE_PROMPT, 0.0, 1.0, 0.0),
     ]:
         print(f"\n--- {label} ---")
