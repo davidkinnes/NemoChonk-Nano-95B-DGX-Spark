@@ -172,7 +172,9 @@ import json, sys
 d = json.load(sys.stdin)
 msg = d["choices"][0]["message"]
 u = d.get("usage", {})
-print(f"Smoke test OK: {msg.get(\"content\", \"\").strip()!r} (completion_tokens={u.get(\"completion_tokens\")})")
+content = (msg.get("content") or "").strip()
+tokens = u.get("completion_tokens")
+print(f"Smoke test OK: {content!r} (completion_tokens={tokens})")
 '
 
 log "Serving $SERVED_NAME at ${URL}/v1"

@@ -37,7 +37,7 @@ HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 API_KEY="${API_KEY:-}"
 
-# Backend: "tensorfold" (native Zig+CUDA, 20s startup, 24-31 tok/s 1x / 58-71 tok/s 4x, ~105 tok/s prefill) or "vllm"
+# Backend: "tensorfold" (native Zig + CUDA) or "vllm" (Docker). See README.md for GB10 benchmarks.
 BACKEND="${BACKEND:-tensorfold}"
 TENSORFOLD_REPO="${TENSORFOLD_REPO:-https://github.com/davidkinnes/TensorFold.git}"
 TENSORFOLD_BRANCH="${TENSORFOLD_BRANCH:-feat/mistral5}"

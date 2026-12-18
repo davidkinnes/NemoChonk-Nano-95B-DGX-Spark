@@ -31,6 +31,21 @@ else
   git clone --depth 1 --branch "$TF_BRANCH" "$TF_REPO" "$TF_DIR"
 fi
 
+if [[ "${TENSORFOLD_GB10_PATCH:-1}" == 1 ]]; then
+  # Patch an isolated source tree so repeated builds leave the checkout clean.
+  stage="$(mktemp -d)"
+  trap 'rm -rf -- "$stage"' EXIT
+  git -C "$TF_DIR" archive HEAD zig/src/families/mistral5 zig/src/core/tokenizer \
+    'zig/kernels/cuda/mistral5*' | tar -x -C "$stage"
+  log "Applying GB10 optimizations to TensorFold $(git -C "$TF_DIR" rev-parse --short HEAD)"
+  (cd "$stage" && git apply -) < patches/0002-tensorfold-gb10.patch
+  TF_DIR="$stage"
+  if [[ "${TENSORFOLD_CHECK_FP4:-0}" == 1 ]]; then
+    "$NVCC" -arch=sm_121 -O3 -I"$TF_DIR/zig/kernels/cuda" scripts/check_tensorfold_fp4.cu -o "$stage/check-fp4"
+    "$stage/check-fp4"
+  fi
+fi
+
 mkdir -p "$TF_BIN_DIR"
 log "Compiling Mistral 5 sm_121 CUDA kernels (mistral5_ops.cubin)"
 "$NVCC" -arch=sm_121 --cubin -O3 \

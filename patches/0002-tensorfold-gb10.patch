@@ -1,0 +1,267 @@
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -31,13 +31,12 @@
+   return lut[nib & 0xFu];
+ }
+
+-// Fast BF16x2 unpack of packed MXFP4 byte (2 E2M1 nibbles) multiplied by E8M0 scale via 1 HMUL2 instruction.
++// PRMT selects the two magnitude bytes for each BF16 without indexed table loads.
+ __device__ __forceinline__ uint32_t ml5_fp4x2_scaled_bf16(uint8_t packed, __nv_bfloat162 sc2) {
+-  static constexpr uint16_t bf16_lut[16] = {
+-      0x0000, 0x3f00, 0x3f80, 0x3fc0, 0x4000, 0x4040, 0x4080, 0x40c0,
+-      0x8000, 0xbf00, 0xbf80, 0xbfc0, 0xc000, 0xc040, 0xc080, 0xc0c0,
+-  };
+-  const uint32_t raw = (uint32_t)bf16_lut[packed & 0xFu] | ((uint32_t)bf16_lut[packed >> 4] << 16);
++  const uint32_t lo = __byte_perm(0xc0800000u, 0xc0804000u, packed);
++  const uint32_t hi = __byte_perm(0x3f3f3f00u, 0x40404040u, packed);
++  const uint32_t signs = ((packed & 0x88u) * 0x01001000u) & 0x80008000u;
++  const uint32_t raw = __byte_perm(lo, hi, 0x5140) | signs;
+   const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&raw);
+   const __nv_bfloat162 prod = __hmul2(v, sc2);
+   return *reinterpret_cast<const uint32_t*>(&prod);
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -16,8 +16,16 @@
+   return ((float)(h >> 8) + 0.5f) * (1.0f / 16777216.0f);
+ }
+
++// All 16 values fit in distinct shared-memory banks. Initialize before any early returns.
++__device__ __forceinline__ const float* ml5_fp4_table() {
++  __shared__ float lut[16];
++  if (threadIdx.x < 16) lut[threadIdx.x] = fp4_e2m1(threadIdx.x);
++  __syncthreads();
++  return lut;
++}
++
+ __device__ __forceinline__ float ml5_dot_mxfp4_blk(
+-    const uint4 packed16, float sc, const __nv_bfloat16* __restrict__ x32) {
++    const uint4 packed16, float sc, const __nv_bfloat16* __restrict__ x32, const float* lut = nullptr) {
+   const uint4* xv = reinterpret_cast<const uint4*>(x32);
+   const uint8_t* pb = reinterpret_cast<const uint8_t*>(&packed16);
+   float acc = 0.0f;
+@@ -29,8 +37,8 @@
+     for (int j = 0; j < 4; ++j) {
+       const uint8_t p = pb[g * 4 + j];
+       const float2 xf = __bfloat1622float2(xp[j]);
+-      acc = fmaf(fp4_e2m1(p & 0xFu), xf.x, acc);
+-      acc = fmaf(fp4_e2m1(p >> 4), xf.y, acc);
++      acc = fmaf(lut ? lut[p & 15] : fp4_e2m1(p & 15), xf.x, acc);
++      acc = fmaf(lut ? lut[p >> 4] : fp4_e2m1(p >> 4), xf.y, acc);
+     }
+   }
+   return acc * sc;
+@@ -122,6 +130,7 @@
+     const int32_t* __restrict__ top_ids,
+     __nv_bfloat16* __restrict__ inter,
+     int B, int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
++  const float* lut = ml5_fp4_table();
+   const int b = blockIdx.z;
+   const int slot = blockIdx.y;
+   if (b >= B || slot >= topk) return;
+@@ -140,7 +149,7 @@
+
+   float acc = 0.0f;
+   for (int blk = lane; blk < n_blocks; blk += 32) {
+-    acc += ml5_dot_mxfp4_blk(__ldg(codes16 + blk), e8m0_to_f32(__ldg(scales + blk)), x_row + blk * 32);
++    acc += ml5_dot_mxfp4_blk(__ldg(codes16 + blk), e8m0_to_f32(__ldg(scales + blk)), x_row + blk * 32, lut);
+   }
+   acc = warp_reduce_sum(acc);
+   if (lane == 0) {
+@@ -159,6 +168,7 @@
+     const float* __restrict__ top_weights,
+     __nv_bfloat16* __restrict__ out,
+     int B, int N, int K, int topk) {
++  const float* lut = ml5_fp4_table();
+   const int b = blockIdx.y;
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+@@ -176,8 +186,9 @@
+     const uint8_t* scales = w2_scales + row_idx * n_blocks;
+     const __nv_bfloat16* xs = inter + ((int64_t)b * topk + slot) * K;
+     float acc = 0.0f;
++#pragma unroll 2
+     for (int blk = lane; blk < n_blocks; blk += 32) {
+-      acc += ml5_dot_mxfp4_blk(__ldg(codes16 + blk), e8m0_to_f32(__ldg(scales + blk)), xs + blk * 32);
++      acc += ml5_dot_mxfp4_blk(__ldg(codes16 + blk), e8m0_to_f32(__ldg(scales + blk)), xs + blk * 32, lut);
+     }
+     acc = warp_reduce_sum(acc);
+     if (lane == 0) total = fmaf(wt, acc, total);
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -177,7 +177,9 @@
+ }
+
+ /// Runs one batched MTP layer step on B rows: (d_mtp_tids, h_in_ptr) at (d_mtp_slots, d_mtp_pos) -> h_out_ptr.
+-pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdeviceptr, B: i32, compute_argmax: bool) !void {
++/// A null output refreshes only the KV cache during prompt warmup and accepted-draft repair.
++pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, output: ?CUdeviceptr, B: i32, compute_argmax: bool) !void {
++    std.debug.assert(output != null or !compute_argmax);
+     const dim: i32 = @intCast(eng.cfg.dim);
+     const w = &eng.mtp.w;
+     // 1. concat(rms_norm(emb[tid], norm_e), rms_norm(h, norm_h)) -> concat_in [B, 2*dim]
+@@ -208,7 +210,7 @@
+         var args = [_]?*anyopaque{ &px, &pw, &po, &pb, &pd, &peps };
+         try eng.cuda.launchOn(eng.stream, eng.k.rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
+     }
+-    {
++    if (output != null) {
+         var px = eng.mtp.res_buf;
+         var pw = w.moe.shortcut_pre_norm;
+         var po = eng.shortcut_buf;
+@@ -222,8 +224,13 @@
+     // 4. Sparse MQA with MTP's own FP8 KV cache
+     const q_total: i32 = @intCast(eng.cfg.n_heads * eng.cfg.head_dim);
+     const hd: i32 = @intCast(eng.cfg.head_dim);
+-    try types.gemmFp8(eng, w.mqa.wq, eng.norm_buf, eng.mqa_q, B, q_total, dim);
+-    try types.gemmFp8Reuse(eng, w.mqa.wk, eng.norm_buf, eng.mqa_k, B, hd, dim);
++    if (output != null) {
++        try types.gemmFp8(eng, w.mqa.wq, eng.norm_buf, eng.mqa_q, B, q_total, dim);
++        try types.gemmFp8Reuse(eng, w.mqa.wk, eng.norm_buf, eng.mqa_k, B, hd, dim);
++    } else {
++        // Without Q, K owns activation quantization for both projections.
++        try types.gemmFp8(eng, w.mqa.wk, eng.norm_buf, eng.mqa_k, B, hd, dim);
++    }
+     try types.gemmFp8Reuse(eng, w.mqa.wv, eng.norm_buf, eng.mqa_v, B, hd, dim);
+     {
+         var pk = eng.mqa_k;
+@@ -240,6 +247,7 @@
+         var args = [_]?*anyopaque{ &pk, &pv, &pkc, &pks, &pvc, &pvs, &psl, &ppos, &pB, &pms, &phd };
+         try eng.cuda.launchOn(eng.stream, eng.k.kv_write_fp8_batch, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+     }
++    const h_out_ptr = output orelse return;
+     {
+         var pq = eng.mqa_q;
+         var pkc = eng.mtp.kv.k_pool;
+@@ -404,7 +412,7 @@
+         try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(r_tids[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(r_pos[0..r_cnt]), self.stream);
+-        try recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(r_cnt), false);
++        try recordMtpLayer(self, self.mtp.h_cur, null, @intCast(r_cnt), false);
+         try self.cuda.syncStream(self.stream);
+     }
+ }
+@@ -510,7 +518,7 @@
+         try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(r_tids[0..n_acc]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..n_acc]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(r_pos[0..n_acc]), self.stream);
+-        try recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(n_acc), false);
++        try recordMtpLayer(self, self.mtp.h_cur, null, @intCast(n_acc), false);
+         try self.cuda.syncStream(self.stream);
+     }
+ }
+--- a/zig/src/families/mistral5/cuda_prefix.zig
++++ b/zig/src/families/mistral5/cuda_prefix.zig
+@@ -88,7 +88,7 @@
+     }
+
+     /// Finds the best idle slot for `prompt`: prefers longest exact prefix (live or prompt snapshot).
+-    /// Note: leaves at least 1 token to run forward so logits & base_h for the final prompt token are always fresh.
++    /// A complete snapshot includes the final hidden state. Live entries still need a fresh final row.
+     pub fn findBestIdle(self: *const PrefixCache, idle_mask: []const bool, prompt: []const u32) ?PrefixMatch {
+         if (prompt.len == 0) return null;
+         var best: ?PrefixMatch = null;
+@@ -108,7 +108,7 @@
+             }
+             if (sp.snap_valid) {
+                 const sn_len = sp.snap_tokens.items.len;
+-                if (sn_len > 0 and sn_len <= max_usable and std.mem.eql(u32, sp.snap_tokens.items, prompt[0..sn_len])) {
++                if (sn_len > 0 and sn_len <= prompt.len and std.mem.eql(u32, sp.snap_tokens.items, prompt[0..sn_len])) {
+                     if (sn_len > best.?.matched) {
+                         best = .{ .slot = sl, .kind = .snap, .matched = sn_len };
+                     }
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -576,13 +576,16 @@
+             self.prefix.invalidateSlot(slot);
+         } else if (match_kind == .snap) {
+             const sh = try self.prefix.restorePromptSnap(self, slot);
++            if (start_pos == tokens.len) {
++                try self.prefix.setLivePrompt(self.a, slot, tokens);
++                return self.finishPrompt(slot, sh, temperature, top_p, min_p, rng);
++            }
+             try self.cuda.dtodAsync(self.mtp.prev_chunk_h, sh, dim_bytes, self.stream);
+         } else if (match_kind == .live) {
+             try self.cuda.dtodAsync(self.mtp.prev_chunk_h, self.mtp.slot_base_h + slot * dim_bytes, dim_bytes, self.stream);
+         }
+
+         var off: usize = if (match_kind == .none) 0 else start_pos;
+-        var last_tok: u32 = 0;
+         var h_tids: [MAX_PREFILL_CHUNK]i32 = undefined;
+         var h_slots: [MAX_PREFILL_CHUNK]i32 = undefined;
+         var h_pos: [MAX_PREFILL_CHUNK]i32 = undefined;
+@@ -615,7 +618,7 @@
+                         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(&b_sl), self.stream);
+                         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(&b_pos), self.stream);
+                         try self.cuda.dtodAsync(self.mtp.h_cur, self.mtp.prev_chunk_h, dim_bytes, self.stream);
+-                        try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, 1, false);
++                        try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, null, 1, false);
+                     }
+                     if (n > local_start + 1) {
+                         const m_cnt = n - 1 - local_start;
+@@ -623,7 +626,7 @@
+                         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(h_slots[local_start .. local_start + m_cnt]), self.stream);
+                         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(h_pos[local_start .. local_start + m_cnt]), self.stream);
+                         try self.cuda.dtodAsync(self.mtp.h_cur, self.norm_buf + local_start * dim_bytes, m_cnt * dim_bytes, self.stream);
+-                        try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(m_cnt), false);
++                        try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, null, @intCast(m_cnt), false);
+                     }
+                 }
+                 if (!is_last and off + n >= mtp_win_start) {
+@@ -633,27 +636,40 @@
+
+             if (is_last) {
+                 const last_h = self.norm_buf + (n - 1) * dim_bytes;
+-                try self.cuda.dtodAsync(self.mtp.slot_base_h + slot * dim_bytes, last_h, dim_bytes, self.stream);
+                 try self.prefix.savePromptSnap(self, slot, tokens, last_h);
+                 try self.prefix.setLivePrompt(self.a, slot, tokens);
+-                if (temperature <= 0.0 or rng == null) {
+-                    try mtp_mod.launchFusedLmHeadArgmax(self, last_h, self.argmax_buf, 1);
+-                } else {
+-                    try types.gemmFp8(self, self.lm_head, last_h, self.logits_buf, 1, @intCast(self.cfg.vocab_size), @intCast(self.cfg.dim));
+-                    const t_a = [_]f32{temperature};
+-                    const tp_a = [_]f32{top_p};
+-                    const mp_a = [_]f32{min_p};
+-                    const sd_a = [_]u64{rng.?.random().int(u64)};
+-                    try types.launchSampleTopp(self, self.logits_buf, &t_a, &tp_a, &mp_a, &sd_a, self.argmax_buf, 1);
+-                }
+-                var next_id: i32 = 0;
+-                try self.cuda.dtohAsync(std.mem.asBytes(&next_id), self.argmax_buf, self.stream);
+-                try self.cuda.syncStream(self.stream);
+-                last_tok = @intCast(next_id);
++                return self.finishPrompt(slot, last_h, temperature, top_p, min_p, rng);
+             }
+             off += n;
+         }
+-        return last_tok;
++        return error.EmptyPromptSuffix;
++    }
++
++    fn finishPrompt(
++        self: *Engine,
++        slot: usize,
++        last_h: CUdeviceptr,
++        temperature: f32,
++        top_p: f32,
++        min_p: f32,
++        rng: ?*std.Random.DefaultPrng,
++    ) !u32 {
++        const dim_bytes: usize = self.cfg.dim * 2;
++        try self.cuda.dtodAsync(self.mtp.slot_base_h + slot * dim_bytes, last_h, dim_bytes, self.stream);
++        if (temperature <= 0.0 or rng == null) {
++            try mtp_mod.launchFusedLmHeadArgmax(self, last_h, self.argmax_buf, 1);
++        } else {
++            try types.gemmFp8(self, self.lm_head, last_h, self.logits_buf, 1, @intCast(self.cfg.vocab_size), @intCast(self.cfg.dim));
++            const t_a = [_]f32{temperature};
++            const tp_a = [_]f32{top_p};
++            const mp_a = [_]f32{min_p};
++            const sd_a = [_]u64{rng.?.random().int(u64)};
++            try types.launchSampleTopp(self, self.logits_buf, &t_a, &tp_a, &mp_a, &sd_a, self.argmax_buf, 1);
++        }
++        var next_id: i32 = 0;
++        try self.cuda.dtohAsync(std.mem.asBytes(&next_id), self.argmax_buf, self.stream);
++        try self.cuda.syncStream(self.stream);
++        return @intCast(next_id);
+     }
+
+     pub fn forwardMtpBatch(

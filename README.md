@@ -1,7 +1,7 @@
 <h1 align="center">Mistral 5 Nano (NemoChonk 95B-A7B) on one DGX Spark</h1>
 
 <p align="center">
-  <img src="assets/banner.jpg" alt="Mistral 5 Nano (NemoChonk 95B-A7B) on 1x NVIDIA DGX Spark" width="100%" />
+  <img src="assets/banner.jpg" alt="Mistral 5 Nano on one DGX Spark. TensorFold achieved 41.74 tok/s for greedy code, 96.33 tok/s across four streams, 2,385 tok/s cold prefill and 85 ms to first token on a repeated prompt." width="100%" />
 </p>
 
 <p align="center">
@@ -11,28 +11,63 @@
   <img src="https://img.shields.io/badge/Weights-MXFP4_MoE_%2B_MTP3-FFAF00.svg" alt="MXFP4 MoE + MTP3" />
 </p>
 
-Self-contained recipe for serving **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (Mistral 5 Nano Preview: 95.2B total / 6.7B active MoE, native MXFP4, 3-token MTP, 512K × 8 slots default / 1M max) on a **single NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory)** with your choice of two backends:
+Serve [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, `sm_121`). The model has 95.2B parameters, with 6.7B active per token. Both backends use native MXFP4 experts, three-token speculative decoding and a default context of 524,288 tokens across eight slots.
 
-1. **`BACKEND=tensorfold` (default; fastest decode at ×1–×4, cold start and follow-up turns — see [Prefill](#prefill-prompt-processing)):** Native Zig + `sm_121` CUDA engine ([`davidkinnes/TensorFold`](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5)) with load-time FP8 linear quantization, fused register-resident GDP chain, fused LM-head argmax, adaptive **MTP-3 + batched `M=B` CUDA Graphs** (greedy and sampled), batched tensor-core prefill with a prompt prefix cache, FP8 KV cache (**512K × 8 slots in ~78 GiB total RAM**), **~20 s cold start**, and upstream-TensorFold-shaped `/health`, `/v1/load` and `/metrics` telemetry (live decode and prefill tok/s).
-2. **`BACKEND=vllm`:** Mistral's official vLLM fork with our 1-line `sm_121` Humming MXFP4 patch (Docker, tool calling, `/v1/responses`).
+- **TensorFold** is the default. The [native Zig and CUDA engine](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5) starts in about 20 seconds once built and uses about 78 GiB of system RAM. Choose it for interactive generation and repeated prompts.
+- **vLLM** runs Mistral's fork in Docker with a [GB10 patch for Humming](patches/0001-sm12x-mxfp4-routed-experts.patch). Choose it for tool calling, `/v1/responses` or [long first-time prompts](#prefill-prompt-processing).
 
-> Inspired by [Mia's AI Lab](https://mia-ai.net/) DGX Spark recipes.
+[Quick start](#quick-start) · [Rebuild and benchmark](#rebuild-and-benchmark) · [Live telemetry](#4-live-telemetry-backendtensorfold)
 
----
+## TensorFold performance on GB10
 
-## Highlights
+The banner shows the live results below. We tested the same model on one Spark before and after applying the patch to TensorFold [2b3f6355](https://github.com/davidkinnes/TensorFold/commit/2b3f6355fca961f380ed31f7d34ddc76b35cccf0), with the same context, slot count and request sequence.
 
-- **Single DGX Spark (`TP=1`, 512K × 8 slots):** Default `CONTEXT=524288` and `SLOTS=8` (`--max-num-seqs 8`), fitting in `55.62 GiB` weights + `44.65 GiB` FP8 KV cache (`fp8_ds_mla`) + `~4 GiB` CUDA graphs, leaving `~13 GiB` host headroom on a 123 GiB Spark with Display Reserved Memory set to `Auto`.
-- **Optional Native TensorFold Backend (`davidkinnes/TensorFold`, branch `feat/mistral5`):** Zero-Python Zig + native `sm_121` CUDA engine with load-time FP8 linear quantization, native packed MXFP4 MoE, FP8 KV cache (**512K × 8 slots in ~71 GiB total RAM**), and full 44-layer CUDA Graph capture — **`27.0 tok/s` single-stream decode** (without MTP) and **~11 s cold startup**.
-- **No 20-minute CUDA compile**: Uses vLLM's official `aarch64` precompiled wheel (`VLLM_USE_PRECOMPILED=1`, pinned to commit `5443de9e975463966b139b7d0432f074b3f0cfc2`) on `nvidia/cuda:13.0.2-devel-ubuntu24.04`.
-- **Day-0 `sm_121` (GB10) support**: Applies a minimal 1-line patch ([`patches/0001-sm12x-mxfp4-routed-experts.patch`](patches/0001-sm12x-mxfp4-routed-experts.patch)) so GB10 (`family 120`) dispatches MXFP4 routed experts to **Humming (`HummingIndexedExperts`)** instead of falling through to the `SM100`-only FlashInfer CuTe-DSL kernel, while dense linears run on `FlashInferCutlassMxfp8LinearKernel` (`sm120`).
-- **Built-in 3-token MTP + CUDA Graphs**: Captures 51/51 piecewise CUDA graphs, with native Mistral reasoning (`reasoning_effort`: `low` / `high` / `max`) and tool calling (`/v1/chat/completions` and `/v1/responses`).
+| Workload | Before | After | Change |
+|---|---:|---:|---:|
+| Greedy code, 1 stream × 256 tokens | 40.58 tok/s | **41.74 tok/s** | +2.9% |
+| Greedy prose, 1 stream × 128 tokens | 42.43 tok/s | **43.91 tok/s** | +3.5% |
+| Greedy code, 4 streams × 128 tokens, aggregate | 93.92 tok/s | **96.33 tok/s** | +2.6% |
+| Cold prefill, 2,361 tokens | 1,898 tok/s | **2,029 tok/s** | +6.9% |
+| Cold prefill, 9,529 tokens | 2,163 tok/s | **2,301 tok/s** | +6.4% |
+| Cold prefill, 19,105 tokens | 2,244 tok/s | **2,385 tok/s** | +6.3% |
+| Identical 9,529-token prompt, time to first token | 4,522 ms | **85 ms** | 53× faster |
+| Follow-up turn, 9,529 cached tokens and 25 new tokens, time to first token | 266 ms | **222 ms** | 16.4% lower |
 
----
+Single-stream decode starts after the first token. Four-stream throughput includes prompt processing and measures all completions over wall time. Cold prefill uses server processing time with zero cached tokens. The 85 ms repeat restored all 9,529 tokens. Changes use unrounded measurements.
 
-## Measured Performance
+An isolated comparison with fresh processes also improved cold prefill by 6.0–6.8% and single-stream code decode by 2.6%. Greedy output fingerprints matched before and after the patch within each comparison. Two long prompts produced different greedy outputs between the live and isolated environments on both builds. The benchmark hashes streamed text fragments, so it cannot establish bitwise equality of logits.
 
-Measured on **1× NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver `580.178.04`, CUDA `13.0`, `123 GiB` usable RAM)** — `524,288` context × `8` slots, 256 completion tokens per stream (streaming SSE), with `scripts/parity_bench.py`. TensorFold is [`davidkinnes/TensorFold@feat/mistral5`](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5), the build `./start.sh` compiles; its greedy output matches the vLLM reference token for token single-stream.
+### GB10 optimizations
+
+The native build applies [a local patch](patches/0002-tensorfold-gb10.patch) to a temporary copy of TensorFold's
+`feat/mistral5` sources. It unpacks FP4 weights with register lookups during prefill and shared memory during
+decode. It skips attention and expert work when the draft model only needs to refresh its KV cache.
+An exact prompt match can restore the saved final hidden state and run the output head again with the new
+sampling settings. The existing snapshot threshold of 64 tokens still applies.
+
+### Rebuild and benchmark
+
+To reproduce, run each build on an idle GPU with the server stopped during compilation. The optional
+GPU check compares all 65,536 packed FP4 byte and scale combinations five times.
+
+```bash
+TENSORFOLD_GB10_PATCH=0 ./scripts/prepare-tensorfold.sh
+./start.sh
+python3 scripts/tensorfold_bench.py > baseline.jsonl
+./stop.sh
+TENSORFOLD_GB10_PATCH=1 TENSORFOLD_CHECK_FP4=1 ./scripts/prepare-tensorfold.sh
+./start.sh
+python3 scripts/tensorfold_bench.py > tuned.jsonl
+```
+
+Existing installations need to rerun `scripts/prepare-tensorfold.sh` to rebuild. Set
+`TENSORFOLD_GB10_PATCH=0` for an unpatched branch or if a newer checkout has incompatible changes.
+
+## Original TensorFold and vLLM comparison
+
+These earlier benchmarks used unpatched TensorFold and a different workload. The tables below retain the original sampled results and 256-token comparisons for both backends.
+
+Measured on **1× NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver `580.178.04`, CUDA `13.0`, `123 GiB` usable RAM)** — `524,288` context × `8` slots, 256 completion tokens per stream (streaming SSE), with `scripts/parity_bench.py`. TensorFold is [`davidkinnes/TensorFold@feat/mistral5`](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5) without the GB10 patch. The original single-stream greedy output matched the vLLM reference token for token.
 
 ### Decode Throughput — Sampled Code (`temperature=1.0`, `min_p=0.005`)
 
@@ -91,8 +126,9 @@ python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1 --skip-prefill
 ### Prerequisites
 
 - **Hardware:** 1× NVIDIA DGX Spark (GB10 `sm_121`, 128 GB unified memory)
-- **Software:** Docker with NVIDIA Container Toolkit (`docker --gpus all`), NVIDIA driver `580.x+` (CUDA 13.0+)
-- **Disk:** ~90 GB free (~58 GiB for model weights + ~25 GiB for the Docker image and FlashInfer JIT cache)
+- **TensorFold** requires Git, the CUDA 13.0+ toolkit with `nvcc`, and Zig 0.17.0. The preparation script downloads Zig if needed.
+- **vLLM** requires Docker with NVIDIA Container Toolkit and an NVIDIA 580.x or newer driver.
+- **Storage** includes about 58 GiB for model weights. Allow about 90 GB total for the Docker backend and its caches.
 
 ### 1. Clone & Start
 
@@ -103,12 +139,9 @@ cp .env.sample .env   # optional: customize PORT, CONTEXT, MODEL_DIR, API_KEY
 ./start.sh
 ```
 
-On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `nemochonk-nano-spark:preview` (clones `mistral/Mistral5-NemoChonk-Preview` at commit `16916ca8`, applies the `SM12x` patch, installs precompiled `aarch64` vLLM + `runai-model-streamer`).
-2. Download `mistralai/NemoChonk-Nano-95B-A7B-Preview` (~58 GiB, ungated) — or set `MODEL_DIR=/path/to/mistral-5-nano-mxfp4` in `.env` if you already downloaded the torrent weights.
-3. Flush Linux page cache (`DROP_CACHES=1`), start the container (`--restart unless-stopped`), wait for `/health`, and run a smoke test.
+On first launch, `./start.sh` runs [the TensorFold build script](scripts/prepare-tensorfold.sh) and downloads the weights if needed. Set `MODEL_DIR` in `.env` to reuse an existing checkpoint. For an existing TensorFold installation, [rebuild](#rebuild-and-benchmark) to pick up the GB10 optimizations.
 
-First boot takes ~5–6 minutes while FlashInfer JIT-compiles `mxfp8_gemm_cutlass_sm120` and `sampling` (cached in `CACHE_DIR`); subsequent boots take ~3 minutes.
+For the Docker backend, set `BACKEND=vllm` in `.env`. The first launch builds the patched image and caches FlashInfer kernels. Allow about 5–6 minutes for that launch and about 3 minutes for subsequent starts.
 
 ### 2. Stop, Restart & Status
 
@@ -192,7 +225,7 @@ From the [NVIDIA DGX Spark Porting Guide](https://docs.nvidia.com/dgx/dgx-spark-
 
 - **Reverse proxies / OpenAI routers injecting `chat_template_kwargs`:** Mistral's tokenizer (`--tokenizer-mode mistral`) rejects `chat_template` / `chat_template_kwargs` with HTTP 400 (`chat_template is not supported for Mistral tokenizers`). Configure your proxy to use `reasoning_effort` (`low`/`high`/`max`) instead of `chat_template_kwargs.enable_thinking`.
 - **1M context (`CONTEXT=1048576`):** Fits inside the `~44.6 GiB` FP8 KV pool on a dedicated 123 GiB Spark (`524288` is the default for comfortable concurrency).
-- **Port exposure:** `HOST=0.0.0.0` binds all interfaces by default; set `API_KEY=...` or `HOST=127.0.0.1` in `.env` if your Spark is on an untrusted network.
+- **Port exposure.** The native TensorFold server binds to all interfaces and does not enforce `API_KEY`. Restrict access with a firewall or an authenticated reverse proxy. The `HOST` and `API_KEY` serving options apply to vLLM.
 
 ---
 
