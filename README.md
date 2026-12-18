@@ -1,30 +1,71 @@
 <h1 align="center">Mistral 5 Nano (NemoChonk 95B-A7B) on one DGX Spark</h1>
 
 <p align="center">
-  <img src="assets/banner-gb10-08fdf902.png" alt="Mistral 5 Nano on one DGX Spark. TensorFold with 1M context across 8 slots and learned DSA: 41.68 tok/s greedy code, 95.90 tok/s across four streams, 2,520 tok/s cold prefill on 19,105 tokens, 114 GiB RAM and 85.66 ms cached TTFT." width="100%" />
+  <img src="assets/banner-gb10-14c5598f.svg" alt="TensorFold NVFP4 on one DGX Spark with six slots. Greedy code 40.99 tok/s, six streams 117.29 tok/s total, cold prefill 1,220 tok/s at 19,105 tokens and repeat latency 85.87 ms." width="100%" />
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/CUDA-13.0_%7C_DGX_Spark_(sm__121)-76B900.svg" alt="CUDA 13.0 DGX Spark sm_121" />
-  <img src="https://img.shields.io/badge/Context-1M_x_8_Slots_(FP8_KV)-orange.svg" alt="Context 1M x 8 Slots" />
-  <img src="https://img.shields.io/badge/Weights-MXFP4_MoE_%2B_MTP3-FFAF00.svg" alt="MXFP4 MoE + MTP3" />
+  <img src="https://img.shields.io/badge/TensorFold-NVFP4_experts_%2B_FP8_trunk_and_head-FFAF00.svg" alt="TensorFold with NVFP4 experts, FP8 trunk and head" />
 </p>
 
-Serve [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, `sm_121`). The model has 95.2B parameters, with 6.7B active per token. Both backends use native MXFP4 experts, three-token speculative decoding and a default context of 1,048,576 tokens across eight slots.
+Run [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark. The default is **TensorFold with [sojufx NVFP4 experts](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4), an FP8 trunk and an FP8 output head**. It serves the same model ID, `NemoChonk-Nano-95B-A7B-Preview`, with 1,048,576 tokens of context, six slots and learned sparse attention enabled.
 
-- **TensorFold** is the default. The [native Zig and CUDA engine](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5) supports [function calls](#native-function-calls) in JSON and streaming chat completions. Choose it for interactive generation and repeated prompts.
-- **vLLM** runs Mistral's fork in Docker with a [GB10 patch for Humming](patches/0001-sm12x-mxfp4-routed-experts.patch). Choose it for `/v1/responses` or [long first-time prompts](#prefill).
+[Quick start](#quick-start) · [Backend and model selection](#backend-and-model-selection) · [Performance](#performance) · [Rebuild and benchmark](#rebuild-and-benchmark) · [Telemetry](#4-live-telemetry-backendtensorfold)
 
-**Long-context recall** uses [learned sparse attention](#learned-attention) (`TENSORFOLD_LEARNED_DSA=1`) by default on TensorFold so target layers rank all causal keys across the 1M context instead of attending only to the most recent 2,048 positions. Set `TENSORFOLD_LEARNED_DSA=0` for the faster recent-window approximation, or use vLLM.
+## Backend and model selection
 
-[Quick start](#quick-start) · [Performance](#performance) · [Rebuild and benchmark](#rebuild-and-benchmark) · [Live telemetry](#4-live-telemetry-backendtensorfold)
+The backend and checkpoint are independent. These examples start a stopped server.
+
+| Command | Engine | Expert weights |
+|---|---|---|
+| `./start.sh` | **TensorFold** | **NVFP4** |
+| `MODEL_VARIANT=original ./start.sh` | TensorFold | Original MXFP4 |
+| `BACKEND=vllm ./start.sh` | vLLM in Docker | NVFP4 |
+| `BACKEND=vllm MODEL_VARIANT=original ./start.sh` | vLLM in Docker | Original MXFP4 |
+
+Use `MODEL_VARIANT=original ./start.sh restart` to switch checkpoints within TensorFold. Return with `MODEL_VARIANT=nvfp4 ./start.sh restart`. When changing engines, stop the current one first (`./stop.sh` for TensorFold or `BACKEND=vllm ./stop.sh` for vLLM). Save the desired settings in `.env` to make them persistent. Shell variables take precedence.
+
+- **TensorFold** uses [native Zig and CUDA](https://github.com/davidkinnes/TensorFold/tree/feat/mistral5). Both variants quantize the main linear projections and output head to FP8 at load. [Patch 0004](patches/0004-tensorfold-nvfp4.patch) reads the NVFP4 codes, E4M3 block scales and FP32 matrix multipliers for both target and MTP experts. This repack duplicates each scale across two adjacent blocks of 16. TensorFold checks every pair and stores one copy. Other NVFP4 layouts with unequal pairs are rejected.
+- **vLLM** uses [sojufx’s SM121 vLLM and FlashInfer patches](https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark/tree/354e904aefd3199fabe2256cf8b43ddded04148d) for NVFP4. The recipe selects `NEMO_TRUNK=fp8`, `NEMO_FP8_HEAD=1`, FlashInfer CUTLASS and one MTP draft token. The original checkpoint uses the [Humming patch](patches/0001-sm12x-mxfp4-routed-experts.patch) and three draft tokens.
+- **Attention and sampling** stay independent of the weight format. TensorFold defaults to [learned DSA](#learned-attention) and `top_p=0.95`. It drafts three tokens on eligible single-stream greedy requests. Sampled requests at `top_p=0.95` and concurrent streams use ordinary decoding. `MTP_TOKENS` configures vLLM only.
+
+TensorFold unpacks the experts in its vector decode and BF16 Tensor Core prefill kernels. The vLLM recipe uses a different FP4 activation path. Speeds measured with one engine do not predict speeds on the other.
 
 ## Performance
 
-All figures are from one NVIDIA DGX Spark (GB10 `sm_121`, BIOS `5.36_0ACUM028`, driver `580.178.04`, CUDA `13.0`, 123 GiB usable RAM) serving a 524,288-token context across 8 slots. Throughput is in tokens per second.
+Measured on one DGX Spark (GB10 `sm_121`, driver `580.178.04`, CUDA 13.0, 123 GiB usable RAM).
 
-### Current TensorFold build
+### TensorFold with learned attention
+
+**NVFP4 and MXFP4 performed similarly on TensorFold.** Greedy code reached 40.99 tok/s on the new default and 41.23 tok/s on the original. All six slots together delivered 117.29 tok/s on NVFP4. One run per checkpoint is insufficient to establish a speed advantage.
+
+Both runs used a fresh isolated process, 1,048,576 tokens of context, six slots, learned DSA and the same prompts. [Raw measurements and streamed output fingerprints](benchmarks/gb10-tensorfold-6-slots.json) include the per-stream timings and test outcomes.
+
+| Workload | Original MXFP4 | Default NVFP4 | Change |
+|---|---:|---:|---:|
+| Greedy code, 1 × 256 | 41.23 tok/s | **40.99 tok/s** | −0.6% |
+| Greedy prose, 1 × 128 | 33.18 tok/s | **32.86 tok/s** | −1.0% |
+| Sampled code, 1 × 128 | 34.72 tok/s | **34.52 tok/s** | −0.6% |
+| Greedy code, 4 × 128, aggregate | 94.82 tok/s | **94.30 tok/s** | −0.5% |
+| Greedy code, 6 × 128, aggregate | 117.70 tok/s | **117.29 tok/s** | −0.3% |
+| Cold prefill, 2,361 tokens | 1,523.0 tok/s | **1,535.5 tok/s** | +0.8% |
+| Cold prefill, 9,529 tokens | 1,286.6 tok/s | **1,286.1 tok/s** | −0.04% |
+| Cold prefill, 19,105 tokens | 1,221.2 tok/s | **1,220.2 tok/s** | −0.1% |
+| 9,529-token repeat, time to first token | 84.73 ms | **85.87 ms** | +1.3% |
+| Edited prompt, time to first token | 1,392.47 ms | **1,399.91 ms** | +0.5% |
+| Follow-up, time to first token | 222.32 ms | **226.32 ms** | +1.8% |
+
+Single-stream decode excludes time to first token. Aggregate throughput divides all generated tokens by wall time, including prompt processing. Cold prefill uses the engine’s processing time with zero cached tokens. The repeat and follow-up reused 9,529 tokens. The edit reused 8,192. Lower times are better. Sampled code used `temperature=1`, `top_p=0.95` and `min_p=0.005`.
+
+**Correctness checks.** Both variants produced identical streamed fingerprints on the tested greedy prompts. The sampled outputs differed. Both passed the edit and undo checks, JSON and streaming tool calls, a simulated tool result and passphrase retrieval at 440, 2,465 and 6,110 tokens. These checks do not establish general quality parity or recall at 1M tokens.
+
+The NVFP4 CUDA test matched all 17,152 CPU reference outputs across W1 and W2 in decode and prefill. The loader verified paired scales for all 29,696 expert matrices, including MTP.
+
+### Historical TensorFold results with recent-window attention
+
+The following older numbers used 524,288 tokens, eight slots and the faster recent-window approximation. Compare only columns within each historical table.
 
 The [prefill patch](patches/0003-tensorfold-prefill.patch) builds on the first GB10 optimizations. Each column below comes from a fresh process on the same Spark, with the same prompts, 8 slots and recent-window attention. These are single runs. The small decode differences do not establish a speedup.
 
@@ -61,7 +102,7 @@ Single-stream decode starts after the first token. Four-stream throughput includ
 
 An isolated comparison with fresh processes also improved cold prefill by 6.0–6.8% and single-stream code decode by 2.6%. Greedy output fingerprints matched before and after the patch within each comparison. Two long prompts produced different greedy outputs between the live and isolated environments on both builds. The benchmark hashes streamed text fragments, so it cannot establish bitwise equality of logits.
 
-### TensorFold and vLLM
+### Historical TensorFold and vLLM comparison with MXFP4
 
 Both backends generated 256 completion tokens per stream over streaming SSE, measured with `scripts/parity_bench.py`. The TensorFold column uses the build **without** the GB10 patches. Single-stream greedy output matched the vLLM reference token for token in this comparison.
 
@@ -90,7 +131,7 @@ Aggregate throughput across all streams and time to first token (TTFT). The hist
 | Cold, 19,105 tokens | 2,218 tok/s | 8.6 s | **4,085 tok/s** | **4.7 s** |
 | Follow-up turn, 9,554 tokens with the prefix already seen | **35,713 tok/s** | **0.27 s** | 11,060 tok/s | 0.9 s |
 
-TensorFold decodes faster at every concurrency tested and resumes a conversation it has already seen in a fraction of a second. vLLM processes long first-time prompts faster, and the gap grows with prompt length.
+In this historical run, TensorFold decoded faster and vLLM processed long first-time prompts faster. The prompts share a prefix, so the historical streaming timings can include cache reuse.
 
 #### Startup and footprint
 
@@ -111,28 +152,29 @@ The prefill kernel converts each accessible FP8 key and value to BF16 once per l
 
 ### Learned attention
 
-`TENSORFOLD_LEARNED_DSA=1` is enabled by default so the target model ranks all causal keys and selects up to 2,048 positions per query. The draft model still uses the recent 2,048-token window (the target model verifies every drafted token, so draft window size does not affect recall). Learned selection needs about 16 GiB extra for index keys at 1M × 8 slots (~8 GiB at 512K × 8 or 1M × 4), plus scratch space, and scoring work grows quadratically with prompt length. Set `TENSORFOLD_LEARNED_DSA=0` to revert to the recent-window approximation. Run `python3 scripts/tensorfold_bench.py --recall-only` on a fresh server in each mode to compare recall.
+`TENSORFOLD_LEARNED_DSA=1` is enabled by default so the target model ranks all causal keys and selects up to 2,048 positions per query. The draft model still uses the recent 2,048-token window (the target model verifies every drafted token, so draft window size does not affect recall). Learned selection needs about 12 GiB extra for index keys at 1M × 6 slots (~8 GiB at 512K × 8 or 1M × 4), plus scratch space, and scoring work grows quadratically with prompt length. Set `TENSORFOLD_LEARNED_DSA=0` to revert to the recent-window approximation. Run `python3 scripts/tensorfold_bench.py --recall-only` on a fresh server in each mode to compare recall.
 
 In a single passphrase test, learned selection returned the correct answer at 440, 2,465 and 6,110 tokens (and at 4,524 tokens with 1M × 8 slots). The recent-window mode returned the correct answer at 440, a wrong answer at 2,465 and no final answer within 96 generated tokens at 6,110. At 6,110 tokens, server prefill took 4.53 seconds with learned selection and 2.53 seconds with the recent window. This small test does not establish full 1M recall or parity with vLLM.
 
 ### Rebuild and benchmark
 
-To compare unpatched TensorFold with both patches enabled, run each build on an idle GPU with the server stopped during compilation. The optional GPU checks cover packed FP4 values and compare six learned selection cases against a CPU stable sort. The benchmark runs the longest prompt first to keep the shorter measurements cold.
+The native build pins [TensorFold 152b6032](https://github.com/davidkinnes/TensorFold/commit/152b6032a873569beff4ec23c98a9cece6e025c4). It applies patches 0002 and 0003 to both variants and patch 0004 only to NVFP4 in a temporary directory. Each checkpoint has a separate binary and CUDA module. `TENSORFOLD_REF` can override the revision. Use `MODEL_VARIANT=original TENSORFOLD_GB10_PATCH=0` for the historical unpatched build.
+
+Start with the server stopped and the GPU idle. The optional checks compare learned selection and FP4 kernels against reference outputs. The benchmark rejects concurrent traffic and unexpected cold prefix hits.
 
 ```bash
-TENSORFOLD_GB10_PATCH=0 ./scripts/prepare-tensorfold.sh
-./start.sh
-python3 scripts/tensorfold_bench.py > baseline.jsonl
-./stop.sh
-TENSORFOLD_GB10_PATCH=1 TENSORFOLD_CHECK_FP4=1 TENSORFOLD_CHECK_DSA=1 ./scripts/prepare-tensorfold.sh
-./start.sh
-python3 scripts/tensorfold_bench.py --check-edits > tuned.jsonl
+python3 scripts/test_profiles.py
+for variant in original nvfp4; do
+  export MODEL_VARIANT="$variant"
+  TENSORFOLD_CHECK_FP4=1 TENSORFOLD_CHECK_DSA=1 ./scripts/prepare-tensorfold.sh
+  ./start.sh
+  python3 scripts/tensorfold_bench.py --check-edits --six-streams > "$variant.jsonl"
+  python3 scripts/tensorfold_bench.py --recall-only > "$variant-recall.jsonl"
+  python3 scripts/check_tensorfold_tools.py
+  ./stop.sh
+done
+unset MODEL_VARIANT
 ```
-
-The combined build was verified on TensorFold [152b6032](https://github.com/davidkinnes/TensorFold/commit/152b6032a873569beff4ec23c98a9cece6e025c4), which includes [PR #1](https://github.com/davidkinnes/TensorFold/pull/1). The performance table above predates the tool-calling merge. The preparation script follows `feat/mistral5` and applies both local patches to a temporary copy.
-
-Existing installations need to rerun `scripts/prepare-tensorfold.sh` to rebuild. Set
-`TENSORFOLD_GB10_PATCH=0` for an unpatched branch or if a newer checkout has incompatible changes.
 
 To reproduce the backend comparison, run this against either backend:
 
@@ -148,9 +190,9 @@ python3 scripts/parity_bench.py --url http://127.0.0.1:8888/v1 --skip-prefill  #
 ### Prerequisites
 
 - **Hardware:** 1× NVIDIA DGX Spark (GB10 `sm_121`, 128 GB unified memory)
-- **TensorFold** requires Git, the CUDA 13.0+ toolkit with `nvcc`, and Zig 0.17.0. The preparation script downloads Zig if needed.
-- **vLLM** requires Docker with NVIDIA Container Toolkit and an NVIDIA 580.x or newer driver.
-- **Storage** includes about 58 GiB for model weights. Allow about 90 GB total for the Docker backend and its caches.
+- **TensorFold** requires Git, Python 3, the CUDA 13.0+ toolkit with `nvcc` and Zig 0.17.0. The preparation script downloads Zig if needed. Install the Hugging Face CLI (`hf`) or Python package `huggingface_hub` to download missing weights.
+- **vLLM** requires Git, Python 3, Docker with NVIDIA Container Toolkit and an NVIDIA 580.x or newer driver.
+- **Storage** needs about 62 GiB for the NVFP4 checkpoint or 59 GiB for the original. Allow about 121 GiB for both sets of weights plus space for build caches and optional Docker images.
 
 ### 1. Clone & Start
 
@@ -161,9 +203,9 @@ cp .env.sample .env   # optional: customize PORT, CONTEXT, MODEL_DIR, API_KEY
 ./start.sh
 ```
 
-On first launch, `./start.sh` runs [the TensorFold build script](scripts/prepare-tensorfold.sh) and downloads the weights if needed. Set `MODEL_DIR` in `.env` to reuse an existing checkpoint. For an existing TensorFold installation, [rebuild](#rebuild-and-benchmark) to pick up the GB10 optimizations.
+On first launch the recipe compiles the selected engine and downloads its checkpoint. Use `MODELS_DIR` for the shared parent directory. Each variant has its own subdirectory, `NemoChonk-Nano-95B-A7B-Preview-NVFP4` or `NemoChonk-Nano-95B-A7B-Preview`. An explicit `MODEL_DIR` must match the selected checkpoint. Clear any old `MODEL_DIR`, `IMAGE`, `MOE_BACKEND` and `MTP_TOKENS` overrides when switching to the new defaults.
 
-For the Docker backend, set `BACKEND=vllm` in `.env`. The first launch builds the patched image and caches FlashInfer kernels, so it takes longer than later starts ([startup times](#startup-and-footprint)).
+To prepare without launching, run `./scripts/prepare-tensorfold.sh` or `./scripts/prepare.sh` for the optional vLLM image. Pass `--skip-download` to build only.
 
 ### 2. Stop, Restart & Status
 
@@ -175,7 +217,7 @@ For the Docker backend, set `BACKEND=vllm` in `.env`. The first launch builds th
 
 ### 3. Query the Server
 
-Use **`top_p=0.95`**, TensorFold’s default, for coding, structured output, tool calls and multi-step reasoning. With positive temperature, this setting uses standard sampling. Single-stream greedy decoding (`temperature=0`) still uses MTP.
+Use **`top_p=0.95`** for coding, structured output, tool calls and multi-step reasoning. This is TensorFold’s default. Send it explicitly to vLLM.
 
 ```bash
 curl http://127.0.0.1:8888/v1/chat/completions \
@@ -198,7 +240,7 @@ python3 scripts/bench.py --url http://127.0.0.1:8888/v1 --streams 1,2,4
 
 #### Native function calls
 
-Send OpenAI-style `tools` to `/v1/chat/completions` with `tool_choice` set to `auto` or `none`. Required and named choices return HTTP 400. When the model requests a function, the server returns `finish_reason: "tool_calls"` and the function name, call ID and JSON arguments. Streaming clients receive tool deltas once the complete set of calls has been validated.
+On TensorFold, send OpenAI-style `tools` to `/v1/chat/completions` with `tool_choice` set to `auto` or `none`. Required and named choices return HTTP 400. When the model requests a function, the server returns `finish_reason: "tool_calls"` and the function name, call ID and JSON arguments. Streaming clients receive tool deltas once the complete set of calls has been validated.
 
 Your client decides whether to execute the function. To continue the conversation, append the assistant message with its `tool_calls`, then a `role: "tool"` message with the matching `tool_call_id` and result.
 
@@ -230,9 +272,9 @@ Average rates over any interval come from differencing two `/metrics` scrapes:
 
 ---
 
-## Why the `sm_121` Patch & Flags Are Needed
+## Original MXFP4 vLLM configuration
 
-Running Mistral's upstream vLLM fork unmodified on a DGX Spark (GB10, compute capability `12.1`) hits four issues that this recipe handles out of the box:
+The following settings apply to `BACKEND=vllm MODEL_VARIANT=original` on the GB10.
 
 1. **Missing `SM12x` MoE dispatch (`patches/0001-sm12x-mxfp4-routed-experts.patch`):** Upstream `mxfp4_routed_experts.py` only routes `SM90` (Hopper) to `Mxfp4MoEMethod` and falls through to `FlashInferCuteDSLMxfp4Experts` (`SM100`/`SM103` only) for everything else. Adding `current_platform.is_device_capability_family(120)` routes GB10 to `Mxfp4MoEMethod`.
 2. **`--moe-backend humming`:** Mistral 5 uses a non-gated `CLAMPED_RELU2_NO_MUL` activation that Marlin does not support; `HummingIndexedExperts` supports both `SM121` and `CLAMPED_RELU2_NO_MUL`.
@@ -258,7 +300,7 @@ From the [NVIDIA DGX Spark Porting Guide](https://docs.nvidia.com/dgx/dgx-spark-
 ## Gotchas
 
 - **Reverse proxies / OpenAI routers injecting `chat_template_kwargs`:** Mistral's tokenizer (`--tokenizer-mode mistral`) rejects `chat_template` / `chat_template_kwargs` with HTTP 400 (`chat_template is not supported for Mistral tokenizers`). Configure your proxy to use `reasoning_effort` (`low`/`high`/`max`) instead of `chat_template_kwargs.enable_thinking`.
-- **1M context (`CONTEXT=1048576`, 8 slots):** Default for both backends on a dedicated 123 GiB Spark. With `TENSORFOLD_LEARNED_DSA=1`, TensorFold uses ~113 GiB total (~10 GiB headroom); lower `CONTEXT=524288` or `SLOTS=4` if you need more UMA headroom.
+- **1M context (`CONTEXT=1048576`, 6 slots):** Default for both backends on a dedicated 123 GiB Spark. Lower `CONTEXT=524288` or `SLOTS=4` if you need more UMA headroom.
 - **Port exposure.** The native TensorFold server binds to all interfaces and does not enforce `API_KEY`. Restrict access with a firewall or an authenticated reverse proxy. The `HOST` and `API_KEY` serving options apply to vLLM.
 
 ---
@@ -266,5 +308,6 @@ From the [NVIDIA DGX Spark Porting Guide](https://docs.nvidia.com/dgx/dgx-spark-
 ## Credits
 
 - **Model & vLLM fork:** [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) & NVIDIA Nemotron Coalition ([`mistral/Mistral5-NemoChonk-Preview`](https://github.com/mistral/Mistral5-NemoChonk-Preview))
+- **NVFP4 checkpoint and optional vLLM patches** by [sojufx](https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark). The [model license](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4/blob/main/LICENSE.md) applies to the weights.
 - **Inference & kernels:** [vLLM](https://github.com/vllm-project/vllm), FlashInfer, Humming kernels
 - **Recipe structure & DGX Spark inspiration:** [Mia's AI Lab](https://mia-ai.net/)

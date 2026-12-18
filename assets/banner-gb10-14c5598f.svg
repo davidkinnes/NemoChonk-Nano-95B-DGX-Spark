@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 365" width="1200" height="365" role="img" aria-labelledby="title desc">
+  <title id="title">Mistral 5 Nano on one DGX Spark</title>
+  <desc id="desc">TensorFold with NVFP4 experts, FP8 trunk and head, 1M context and six slots. Greedy code 40.99 tokens per second, six streams 117.29 aggregate, cold prefill 1,220 tokens per second and repeat latency 85.87 milliseconds.</desc>
+  <defs>
+    <linearGradient id="back" x2="1" y2=".45">
+      <stop stop-color="#101622"/><stop offset="1" stop-color="#142831"/>
+    </linearGradient>
+    <linearGradient id="lines">
+      <stop stop-color="#2edabc" stop-opacity="0"/><stop offset=".6" stop-color="#49eed0"/><stop offset="1" stop-color="#c8ed6a"/>
+    </linearGradient>
+    <clipPath id="edge"><rect width="1200" height="365" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#edge)">
+    <rect width="1200" height="365" fill="url(#back)"/>
+    <g transform="translate(0 -5) scale(1 0.8)" stroke="url(#lines)" fill="none" opacity=".72" stroke-width="1.6">
+      <path d="M695 30 C875 160 905 -104 1025 37 S1190 86 1250 -58"/>
+      <path d="M695 35 C875 162 905 -91 1025 41 S1190 78 1250 -53"/>
+      <path d="M695 40 C875 164 905 -78 1025 45 S1190 70 1250 -48"/>
+      <path d="M695 45 C875 166 905 -65 1025 49 S1190 62 1250 -43"/>
+      <path d="M695 50 C875 168 905 -52 1025 53 S1190 54 1250 -38"/>
+      <path d="M695 55 C875 170 905 -39 1025 57 S1190 46 1250 -33"/>
+      <path d="M695 60 C875 172 905 -26 1025 61 S1190 38 1250 -28"/>
+      <path d="M695 65 C875 174 905 -13 1025 65 S1190 30 1250 -23"/>
+      <path d="M695 70 C875 176 905 0 1025 69 S1190 22 1250 -18"/>
+      <path d="M695 75 C875 178 905 13 1025 73 S1190 14 1250 -13"/>
+      <path d="M695 80 C875 180 905 26 1025 77 S1190 6 1250 -8"/>
+      <path d="M695 85 C875 182 905 39 1025 81 S1190 -2 1250 -3"/>
+      <path d="M695 90 C875 184 905 52 1025 85 S1190 -10 1250 2"/>
+      <path d="M695 95 C875 186 905 65 1025 89 S1190 -18 1250 7"/>
+      <path d="M695 100 C875 188 905 78 1025 93 S1190 -26 1250 12"/>
+      <path d="M695 105 C875 190 905 91 1025 97 S1190 -34 1250 17"/>
+      <path d="M695 110 C875 192 905 104 1025 101 S1190 -42 1250 22"/>
+      <path d="M695 115 C875 194 905 117 1025 105 S1190 -50 1250 27"/>
+      <path d="M695 120 C875 196 905 130 1025 109 S1190 -58 1250 32"/>
+      <path d="M695 125 C875 198 905 143 1025 113 S1190 -66 1250 37"/>
+      <path d="M695 130 C875 200 905 156 1025 117 S1190 -74 1250 42"/>
+    </g>
+    <g font-family="Helvetica Neue,Arial,sans-serif" fill="#f7fafc">
+      <text x="48" y="50" font-weight="700" font-size="19" letter-spacing="3" fill="#79f7ce">TENSORFOLD  /  DGX SPARK GB10</text>
+      <text x="45" y="117" font-size="61" font-weight="700" letter-spacing="-2">Mistral 5 Nano</text>
+      <text x="48" y="164" font-size="23" fill="#d1dce5">NVFP4 experts · FP8 trunk and head · 1M context · 6 slots · Learned DSA</text>
+      <path d="M48 196H1152 M315 226V328 M601 226V328 M895 226V328" stroke="#445562"/>
+      <g transform="translate(48,0)">
+        <text y="238" fill="#dae5ec" font-size="21">Greedy code</text>
+        <text y="292" fill="#baf78a" font-size="49" font-weight="700">40.99</text>
+        <text y="328" fill="#abbfc9" font-size="19">1 stream · tok/s</text>
+      </g>
+      <g transform="translate(348,0)">
+        <text y="238" fill="#dae5ec" font-size="21">Greedy code</text>
+        <text y="292" fill="#baf78a" font-size="49" font-weight="700">117.29</text>
+        <text y="328" fill="#abbfc9" font-size="19">6 streams · total tok/s</text>
+      </g>
+      <g transform="translate(634,0)">
+        <text y="238" fill="#dae5ec" font-size="21">Cold prefill</text>
+        <text y="292" fill="#baf78a" font-size="49" font-weight="700">1,220</text>
+        <text y="328" fill="#abbfc9" font-size="19">19,105 tokens · tok/s</text>
+      </g>
+      <g transform="translate(929,0)">
+        <text y="238" fill="#dae5ec" font-size="21">Cached TTFT</text>
+        <text y="292" fill="#baf78a" font-size="49" font-weight="700">85.87</text>
+        <text y="328" fill="#abbfc9" font-size="19">9,529 tokens · ms</text>
+      </g>
+    </g>
+  </g>
+</svg>

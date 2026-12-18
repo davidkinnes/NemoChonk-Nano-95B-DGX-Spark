@@ -175,6 +175,8 @@ def check_edits(url, original):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8888/v1")
+    ap.add_argument("--six-streams", action="store_true",
+                    help="Also measure six simultaneous 128-token greedy code streams")
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--compare-mtp", action="store_true",
                        help="Compare omitted top_p with top_p=1 for sampled code on TensorFold")
@@ -210,6 +212,8 @@ def main():
                 {"role": "user", "content": "Now list three bullet points from the text above."}], 16)
     if args.check_edits:
         check_edits(url, original)
+    if args.six_streams:
+        run(url, "code6", user(CODE_PROMPT), 128, count=6)
 
 
 if __name__ == "__main__":

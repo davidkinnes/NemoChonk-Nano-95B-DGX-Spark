@@ -1,0 +1,643 @@
+{
+  "hardware": "1 x NVIDIA DGX Spark GB10, 580.178.04, CUDA 13.0",
+  "backend": "TensorFold",
+  "revision": "152b6032a873569beff4ec23c98a9cece6e025c4",
+  "context": 1048576,
+  "slots": 6,
+  "learned_dsa": true,
+  "top_p_sampled": 0.95,
+  "checkpoints": {
+    "original": "mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3f4de49ebdaed5ca745acee74757713d6",
+    "nvfp4": "sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4@5d2bd225d8166ca954b4a6f949d3394c51673505"
+  },
+  "results": [
+    {
+      "variant": "original",
+      "runs": [
+        {
+          "name": "warmup",
+          "cached": 0,
+          "prefill": 111.7,
+          "aggregate": 44.09,
+          "streams": [
+            {
+              "ttft_ms": 138.67,
+              "sha256": "9d86ff2bfa55d054c9931ce2956a2f5ee670a00c92f54b5ac48da06a51cc8139",
+              "decode": 67.72,
+              "prompt_tokens": 9,
+              "completion_tokens": 16,
+              "total_tokens": 25
+            }
+          ]
+        },
+        {
+          "name": "code",
+          "cached": 0,
+          "prefill": 226.4,
+          "aggregate": 40.13,
+          "streams": [
+            {
+              "ttft_ms": 193.65,
+              "sha256": "0a3520300a6514b09bd63e7d420a8c988b09d2784bc4fef629c5118c9fa26ef9",
+              "decode": 41.23,
+              "prompt_tokens": 31,
+              "completion_tokens": 256,
+              "total_tokens": 287
+            }
+          ]
+        },
+        {
+          "name": "prose",
+          "cached": 0,
+          "prefill": 218.9,
+          "aggregate": 31.75,
+          "streams": [
+            {
+              "ttft_ms": 203.47,
+              "sha256": "8e1384d62273421d579d80cbe81dd405e9168a36d22e5ad6a39273e33c3a97bb",
+              "decode": 33.18,
+              "prompt_tokens": 32,
+              "completion_tokens": 128,
+              "total_tokens": 160
+            }
+          ]
+        },
+        {
+          "name": "code4",
+          "cached": 0,
+          "prefill": 226.7,
+          "aggregate": 94.82,
+          "streams": [
+            {
+              "ttft_ms": 587.29,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 26.39,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 586.43,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 26.39,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 586.44,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 26.39,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 586.87,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 26.4,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            }
+          ]
+        },
+        {
+          "name": "sample",
+          "cached": 0,
+          "prefill": 227.5,
+          "aggregate": 33.46,
+          "streams": [
+            {
+              "ttft_ms": 166.88,
+              "sha256": "e27e7a0b623b1b44504d9cfbcec80f01efcfecc1c0bd7d5ba7fdc66483f46135",
+              "decode": 34.72,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            }
+          ]
+        },
+        {
+          "name": "cold16384",
+          "cached": 0,
+          "prefill": 1221.2,
+          "aggregate": 1.0,
+          "streams": [
+            {
+              "ttft_ms": 15726.51,
+              "sha256": "4e43ea1e13727f5a1411b243fc0ba0f5d9f83b044a570741995992230a7d76ce",
+              "decode": 46.63,
+              "prompt_tokens": 19105,
+              "completion_tokens": 16,
+              "total_tokens": 19121
+            }
+          ]
+        },
+        {
+          "name": "cold8192",
+          "cached": 0,
+          "prefill": 1286.6,
+          "aggregate": 2.05,
+          "streams": [
+            {
+              "ttft_ms": 7487.49,
+              "sha256": "4e43ea1e13727f5a1411b243fc0ba0f5d9f83b044a570741995992230a7d76ce",
+              "decode": 47.42,
+              "prompt_tokens": 9529,
+              "completion_tokens": 16,
+              "total_tokens": 9545
+            }
+          ]
+        },
+        {
+          "name": "repeat",
+          "cached": 9529,
+          "prefill": 0.0,
+          "aggregate": 38.72,
+          "streams": [
+            {
+              "ttft_ms": 84.73,
+              "sha256": "4e43ea1e13727f5a1411b243fc0ba0f5d9f83b044a570741995992230a7d76ce",
+              "decode": 45.71,
+              "prompt_tokens": 9529,
+              "completion_tokens": 16,
+              "total_tokens": 9545
+            }
+          ]
+        },
+        {
+          "name": "turn2",
+          "cached": 9529,
+          "prefill": 176.5,
+          "aggregate": 34.41,
+          "streams": [
+            {
+              "ttft_ms": 222.32,
+              "sha256": "bbd0788ad6dc40aedf24c0d7bb646406bc9ce20ae2ea2f52f61ec90d16b71a25",
+              "decode": 61.88,
+              "prompt_tokens": 9554,
+              "completion_tokens": 16,
+              "total_tokens": 9570
+            }
+          ]
+        },
+        {
+          "name": "cold2048",
+          "cached": 0,
+          "prefill": 1523.0,
+          "aggregate": 8.2,
+          "streams": [
+            {
+              "ttft_ms": 1631.35,
+              "sha256": "5676f8a907db8e83ab6153bcb3c17409936b078c3302d439e2f03fbf8c729edb",
+              "decode": 47.0,
+              "prompt_tokens": 2361,
+              "completion_tokens": 16,
+              "total_tokens": 2377
+            }
+          ]
+        },
+        {
+          "name": "edit",
+          "cached": 8192,
+          "prefill": 1024.2,
+          "aggregate": 9.32,
+          "streams": [
+            {
+              "ttft_ms": 1392.47,
+              "sha256": "35684e2ebcced0402169b163e7dddd0fb5e6862fea32dd2a799a1fd1cffec41b",
+              "decode": 46.28,
+              "prompt_tokens": 9530,
+              "completion_tokens": 16,
+              "total_tokens": 9546
+            }
+          ]
+        },
+        {
+          "name": "undo",
+          "cached": 8192,
+          "prefill": 1026.1,
+          "aggregate": 9.34,
+          "streams": [
+            {
+              "ttft_ms": 1384.43,
+              "sha256": "4e43ea1e13727f5a1411b243fc0ba0f5d9f83b044a570741995992230a7d76ce",
+              "decode": 45.71,
+              "prompt_tokens": 9529,
+              "completion_tokens": 16,
+              "total_tokens": 9545
+            }
+          ]
+        },
+        {
+          "name": "one-token-tail",
+          "cached": 4096,
+          "matched": true
+        },
+        {
+          "name": "code6",
+          "cached": 0,
+          "prefill": 222.8,
+          "aggregate": 117.7,
+          "streams": [
+            {
+              "ttft_ms": 882.03,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.51,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 882.58,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.52,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 882.24,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.52,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 881.18,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.51,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 881.58,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.51,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 881.2,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.52,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            }
+          ]
+        }
+      ],
+      "recall": [
+        {
+          "name": "recall",
+          "matched": true,
+          "finish": "stop",
+          "prompt_tokens": 440,
+          "cached": 0,
+          "prefill_ms": 392.645
+        },
+        {
+          "name": "recall",
+          "matched": true,
+          "finish": "stop",
+          "prompt_tokens": 2465,
+          "cached": 0,
+          "prefill_ms": 1602.863
+        },
+        {
+          "name": "recall",
+          "matched": true,
+          "finish": "stop",
+          "prompt_tokens": 6110,
+          "cached": 0,
+          "prefill_ms": 4519.462
+        }
+      ],
+      "tool_checks": [
+        "JSON returned a valid get_weather call",
+        "SSE returned a valid get_weather call",
+        "Synthetic result returned to the model with tool calls disabled",
+        "Unsupported tool_choice correctly rejected"
+      ]
+    },
+    {
+      "variant": "nvfp4",
+      "runs": [
+        {
+          "name": "warmup",
+          "cached": 0,
+          "prefill": 124.8,
+          "aggregate": 43.6,
+          "streams": [
+            {
+              "ttft_ms": 132.77,
+              "sha256": "9d86ff2bfa55d054c9931ce2956a2f5ee670a00c92f54b5ac48da06a51cc8139",
+              "decode": 64.78,
+              "prompt_tokens": 9,
+              "completion_tokens": 16,
+              "total_tokens": 25
+            }
+          ]
+        },
+        {
+          "name": "code",
+          "cached": 0,
+          "prefill": 224.1,
+          "aggregate": 39.89,
+          "streams": [
+            {
+              "ttft_ms": 195.82,
+              "sha256": "0a3520300a6514b09bd63e7d420a8c988b09d2784bc4fef629c5118c9fa26ef9",
+              "decode": 40.99,
+              "prompt_tokens": 31,
+              "completion_tokens": 256,
+              "total_tokens": 287
+            }
+          ]
+        },
+        {
+          "name": "prose",
+          "cached": 0,
+          "prefill": 217.7,
+          "aggregate": 31.46,
+          "streams": [
+            {
+              "ttft_ms": 204.44,
+              "sha256": "8e1384d62273421d579d80cbe81dd405e9168a36d22e5ad6a39273e33c3a97bb",
+              "decode": 32.86,
+              "prompt_tokens": 32,
+              "completion_tokens": 128,
+              "total_tokens": 160
+            }
+          ]
+        },
+        {
+          "name": "code4",
+          "cached": 0,
+          "prefill": 221.7,
+          "aggregate": 94.3,
+          "streams": [
+            {
+              "ttft_ms": 599.58,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 26.3,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 599.49,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 26.3,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 599.72,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 26.3,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 599.38,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 26.3,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            }
+          ]
+        },
+        {
+          "name": "sample",
+          "cached": 0,
+          "prefill": 223.9,
+          "aggregate": 33.27,
+          "streams": [
+            {
+              "ttft_ms": 168.27,
+              "sha256": "5ec48c95c6e496e1c4eb4480a0c57840f0531a739f5a55765e62d3f81a61c9e1",
+              "decode": 34.52,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            }
+          ]
+        },
+        {
+          "name": "cold16384",
+          "cached": 0,
+          "prefill": 1220.2,
+          "aggregate": 1.0,
+          "streams": [
+            {
+              "ttft_ms": 15740.28,
+              "sha256": "4e43ea1e13727f5a1411b243fc0ba0f5d9f83b044a570741995992230a7d76ce",
+              "decode": 45.06,
+              "prompt_tokens": 19105,
+              "completion_tokens": 16,
+              "total_tokens": 19121
+            }
+          ]
+        },
+        {
+          "name": "cold8192",
+          "cached": 0,
+          "prefill": 1286.1,
+          "aggregate": 2.05,
+          "streams": [
+            {
+              "ttft_ms": 7491.43,
+              "sha256": "4e43ea1e13727f5a1411b243fc0ba0f5d9f83b044a570741995992230a7d76ce",
+              "decode": 46.84,
+              "prompt_tokens": 9529,
+              "completion_tokens": 16,
+              "total_tokens": 9545
+            }
+          ]
+        },
+        {
+          "name": "repeat",
+          "cached": 9529,
+          "prefill": 0.0,
+          "aggregate": 38.23,
+          "streams": [
+            {
+              "ttft_ms": 85.87,
+              "sha256": "4e43ea1e13727f5a1411b243fc0ba0f5d9f83b044a570741995992230a7d76ce",
+              "decode": 45.16,
+              "prompt_tokens": 9529,
+              "completion_tokens": 16,
+              "total_tokens": 9545
+            }
+          ]
+        },
+        {
+          "name": "turn2",
+          "cached": 9529,
+          "prefill": 172.4,
+          "aggregate": 34.35,
+          "streams": [
+            {
+              "ttft_ms": 226.32,
+              "sha256": "bbd0788ad6dc40aedf24c0d7bb646406bc9ce20ae2ea2f52f61ec90d16b71a25",
+              "decode": 62.72,
+              "prompt_tokens": 9554,
+              "completion_tokens": 16,
+              "total_tokens": 9570
+            }
+          ]
+        },
+        {
+          "name": "cold2048",
+          "cached": 0,
+          "prefill": 1535.5,
+          "aggregate": 8.25,
+          "streams": [
+            {
+              "ttft_ms": 1619.07,
+              "sha256": "5676f8a907db8e83ab6153bcb3c17409936b078c3302d439e2f03fbf8c729edb",
+              "decode": 46.83,
+              "prompt_tokens": 2361,
+              "completion_tokens": 16,
+              "total_tokens": 2377
+            }
+          ]
+        },
+        {
+          "name": "edit",
+          "cached": 8192,
+          "prefill": 1017.1,
+          "aggregate": 9.32,
+          "streams": [
+            {
+              "ttft_ms": 1399.91,
+              "sha256": "35684e2ebcced0402169b163e7dddd0fb5e6862fea32dd2a799a1fd1cffec41b",
+              "decode": 47.37,
+              "prompt_tokens": 9530,
+              "completion_tokens": 16,
+              "total_tokens": 9546
+            }
+          ]
+        },
+        {
+          "name": "undo",
+          "cached": 8192,
+          "prefill": 1027.1,
+          "aggregate": 9.35,
+          "streams": [
+            {
+              "ttft_ms": 1383.2,
+              "sha256": "4e43ea1e13727f5a1411b243fc0ba0f5d9f83b044a570741995992230a7d76ce",
+              "decode": 45.87,
+              "prompt_tokens": 9529,
+              "completion_tokens": 16,
+              "total_tokens": 9545
+            }
+          ]
+        },
+        {
+          "name": "one-token-tail",
+          "cached": 4096,
+          "matched": true
+        },
+        {
+          "name": "code6",
+          "cached": 0,
+          "prefill": 220.9,
+          "aggregate": 117.29,
+          "streams": [
+            {
+              "ttft_ms": 888.01,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.45,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 888.78,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.46,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 888.24,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.45,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 886.81,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.45,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 887.4,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.45,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            },
+            {
+              "ttft_ms": 886.52,
+              "sha256": "1832c91c8a74e0020c2a29524a27fd36e035de68b111ea56affbb89e7c58cb6a",
+              "decode": 22.45,
+              "prompt_tokens": 31,
+              "completion_tokens": 128,
+              "total_tokens": 159
+            }
+          ]
+        }
+      ],
+      "recall": [
+        {
+          "name": "recall",
+          "matched": true,
+          "finish": "stop",
+          "prompt_tokens": 440,
+          "cached": 0,
+          "prefill_ms": 393.133
+        },
+        {
+          "name": "recall",
+          "matched": true,
+          "finish": "stop",
+          "prompt_tokens": 2465,
+          "cached": 0,
+          "prefill_ms": 1588.598
+        },
+        {
+          "name": "recall",
+          "matched": true,
+          "finish": "stop",
+          "prompt_tokens": 6110,
+          "cached": 0,
+          "prefill_ms": 4509.499
+        }
+      ],
+      "tool_checks": [
+        "JSON returned a valid get_weather call",
+        "SSE returned a valid get_weather call",
+        "Synthetic result returned to the model with tool calls disabled",
+        "Unsupported tool_choice correctly rejected"
+      ]
+    }
+  ]
+}
