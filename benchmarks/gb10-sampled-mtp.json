@@ -1,0 +1,89 @@
+{
+  "model": "NemoChonk-Nano-95B-A7B-Preview",
+  "hardware": "1 NVIDIA DGX Spark GB10",
+  "tensorfold": "152b6032a873569beff4ec23c98a9cece6e025c4",
+  "recipe": "023406f70b65baecd741286dbd65f4da0d7fb307",
+  "streams": 1,
+  "prompt": "scripts/parity_bench.py CODE_PROMPT",
+  "note": "null means top_p was omitted (server default 0.95). Decode rates are tokens per second after the first token. Each run reports per-request counter deltas.",
+  "comparisons": [
+    {
+      "name": "sampled-code",
+      "temperature": 1,
+      "min_p": 0.005,
+      "completion_tokens": 128,
+      "runs": [
+        {
+          "top_p": null,
+          "decode": 34.96,
+          "decode_rounds_total": 127,
+          "mtp_drafted_total": 0,
+          "mtp_accepted_total": 0
+        },
+        {
+          "top_p": 1,
+          "decode": 37.21,
+          "decode_rounds_total": 61,
+          "mtp_drafted_total": 183,
+          "mtp_accepted_total": 67
+        },
+        {
+          "top_p": 1,
+          "decode": 40.77,
+          "decode_rounds_total": 56,
+          "mtp_drafted_total": 168,
+          "mtp_accepted_total": 72
+        },
+        {
+          "top_p": null,
+          "decode": 34.95,
+          "decode_rounds_total": 127,
+          "mtp_drafted_total": 0,
+          "mtp_accepted_total": 0
+        }
+      ],
+      "default_mean": 34.955,
+      "top_p_1_mean": 38.99,
+      "change_pct": 11.5
+    },
+    {
+      "name": "sampled-code",
+      "temperature": 1,
+      "min_p": 0.005,
+      "completion_tokens": 128,
+      "runs": [
+        {
+          "top_p": null,
+          "decode": 34.37,
+          "decode_rounds_total": 127,
+          "mtp_drafted_total": 0,
+          "mtp_accepted_total": 0
+        },
+        {
+          "top_p": 1,
+          "decode": 45.59,
+          "decode_rounds_total": 50,
+          "mtp_drafted_total": 150,
+          "mtp_accepted_total": 80
+        },
+        {
+          "top_p": 1,
+          "decode": 39.53,
+          "decode_rounds_total": 58,
+          "mtp_drafted_total": 174,
+          "mtp_accepted_total": 69
+        },
+        {
+          "top_p": null,
+          "decode": 34.79,
+          "decode_rounds_total": 127,
+          "mtp_drafted_total": 0,
+          "mtp_accepted_total": 0
+        }
+      ],
+      "default_mean": 34.58,
+      "top_p_1_mean": 42.56,
+      "change_pct": 23.1
+    }
+  ]
+}

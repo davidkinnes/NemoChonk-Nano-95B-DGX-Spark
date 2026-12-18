@@ -3,7 +3,9 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import statistics
 import time
+import urllib.parse
 import urllib.request
 
 from parity_bench import CODE_PROMPT, PROSE_PROMPT, make_long_text
@@ -14,10 +16,12 @@ def load(url):
         return json.load(r)
 
 
-def stream(url, messages, limit, temperature):
+def stream(url, messages, limit, temperature, top_p=1.0):
     data = dict(model="NemoChonk-Nano-95B-A7B-Preview", messages=messages,
-                temperature=temperature, top_p=1.0, min_p=0.005 if temperature else 0.0,
+                temperature=temperature, min_p=0.005 if temperature else 0.0,
                 max_tokens=limit, stream=True, stream_options={"include_usage": True})
+    if top_p is not None:
+        data["top_p"] = top_p
     req = urllib.request.Request(url + "/chat/completions", json.dumps(data).encode(),
                                  {"Content-Type": "application/json"})
     start = time.perf_counter()
@@ -67,6 +71,46 @@ def run(url, name, messages, limit, temp=0.0, count=1):
 
 def user(prompt):
     return [{"role": "user", "content": prompt}]
+
+
+def mtp_counters(url):
+    keys = ("decode_rounds_total", "mtp_drafted_total", "mtp_accepted_total")
+    with urllib.request.urlopen(urllib.parse.urljoin(url + "/", "../metrics"), timeout=10) as response:
+        counts = {}
+        for line in response:
+            if line.startswith(b"tensorfold:"):
+                key, value = line.decode().split()[:2]
+                name = key.split(":", 1)[1]
+                if name in keys:
+                    counts[name] = int(value)
+    if len(counts) != len(keys):
+        raise RuntimeError("TensorFold MTP counters are missing")
+    return counts
+
+
+def compare_mtp(url):
+    # Alternate the order between pairs. None omits top_p on the wire.
+    rows = []
+    for top_p in (None, 1.0, 1.0, None):
+        before = load(url)
+        if before["running"] or before["waiting"]:
+            raise RuntimeError("Server busy")
+        start = mtp_counters(url)
+        row = stream(url, user(CODE_PROMPT), 128, 1.0, top_p=top_p)
+        delta = {k: v - start[k] for k, v in mtp_counters(url).items()}
+        if load(url)["requests_started"] != before["requests_started"] + 1:
+            raise RuntimeError("Concurrent traffic affected MTP counters")
+        if row["completion_tokens"] != 128 or min(delta.values()) < 0:
+            raise RuntimeError("Short completion or counters reset during MTP comparison")
+        if (delta["mtp_drafted_total"] > 0) != (top_p is not None):
+            raise RuntimeError("Unexpected MTP activity. Check server defaults and version.")
+        rows.append(dict(top_p=top_p, decode=row["decode"], **delta))
+    baseline = statistics.mean(r["decode"] for r in rows if r["top_p"] is None)
+    sampled = statistics.mean(r["decode"] for r in rows if r["top_p"] is not None)
+    print(json.dumps(dict(name="sampled-code", temperature=1.0, min_p=0.005,
+                          completion_tokens=128, runs=rows, default_mean=baseline,
+                          top_p_1_mean=sampled, change_pct=round(100 * (sampled / baseline - 1), 1)),
+                     indent=2))
 
 
 def check_recall(url):
@@ -131,12 +175,17 @@ def check_edits(url, original):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8888/v1")
-    ap.add_argument("--check-edits", action="store_true",
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--compare-mtp", action="store_true",
+                       help="Compare omitted top_p with top_p=1 for sampled code on TensorFold")
+    modes.add_argument("--check-edits", action="store_true",
                     help="Test partial checkpoints and one-token tails on the patched build")
-    ap.add_argument("--recall-only", action="store_true",
+    modes.add_argument("--recall-only", action="store_true",
                     help="Run three passphrase probes instead of the speed benchmark")
     args = ap.parse_args()
     url = args.url.rstrip("/")
+    if args.compare_mtp:
+        return compare_mtp(url)
     if args.recall_only:
         return check_recall(url)
     run(url, "warmup", user("List the first ten primes."), 16)
