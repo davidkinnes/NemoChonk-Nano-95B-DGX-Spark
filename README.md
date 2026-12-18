@@ -1,7 +1,7 @@
 <h1 align="center">Mistral 5 Nano (NemoChonk 95B-A7B) on one DGX Spark</h1>
 
 <p align="center">
-  <img src="assets/banner-gb10-ee26f74a.jpg" alt="Mistral 5 Nano on one DGX Spark. TensorFold achieved 41.74 tok/s for greedy code, 96.33 tok/s across four streams, 2,385 tok/s cold prefill and 85 ms to first token on a repeated prompt." width="100%" />
+  <img src="assets/banner-gb10-04370d98.png" alt="Mistral 5 Nano on one DGX Spark. TensorFold achieved 41.68 tok/s for greedy code, 95.90 tok/s across four streams, 2,520 tok/s cold prefill on 19,105 tokens and 85.66 ms to first token on a repeated prompt." width="100%" />
 </p>
 
 <p align="center">
@@ -44,7 +44,7 @@ After restarting the service, all tested greedy fingerprints matched the isolate
 
 ### First GB10 build
 
-The banner shows the first GB10 comparison. It used [patch 0002](patches/0002-tensorfold-gb10.patch) on TensorFold [2b3f6355](https://github.com/davidkinnes/TensorFold/commit/2b3f6355fca961f380ed31f7d34ddc76b35cccf0). The baseline used the same commit without that patch, with the same context, slot count and request sequence. Measured with `scripts/tensorfold_bench.py`.
+The first GB10 comparison used [patch 0002](patches/0002-tensorfold-gb10.patch) on TensorFold [2b3f6355](https://github.com/davidkinnes/TensorFold/commit/2b3f6355fca961f380ed31f7d34ddc76b35cccf0). The baseline used the same commit without that patch, with the same context, slot count and request sequence. Measured with `scripts/tensorfold_bench.py`.
 
 | Workload | Before | After | Change |
 |---|---:|---:|---:|
