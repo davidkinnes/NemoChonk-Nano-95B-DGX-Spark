@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared settings for start.sh, stop.sh, and scripts/prepare.sh.
+# Shared settings for start.sh, stop.sh, and the prepare scripts.
 # Precedence: environment > ./.env > defaults below.
 if [[ -f ./.env ]]; then
   while IFS= read -r _line || [[ -n "$_line" ]]; do
@@ -15,67 +15,47 @@ if [[ -f ./.env ]]; then
 fi
 unset _line _key _value
 
-# Profiles have separate images, weight directories and caches.
-BACKEND="${BACKEND:-tensorfold}"
-MODEL_VARIANT="${MODEL_VARIANT:-nvfp4}"
-case "$BACKEND" in
-  vllm|tensorfold) ;;
-  *) echo "BACKEND must be vllm or tensorfold" >&2; exit 1 ;;
-esac
-MODEL_BASE=NemoChonk-Nano-95B-A7B-Preview
-SERVED_NAME="${SERVED_NAME:-$MODEL_BASE}"
-CONTAINER_NAME="${CONTAINER_NAME:-nemochonk-nano}"
+# Storage
 MODELS_DIR="${MODELS_DIR:-$HOME/.cache/nemochonk/models}"
 CACHE_DIR="${CACHE_DIR:-$HOME/.cache/nemochonk/cache}"
 STATE_DIR="${STATE_DIR:-./.state}"
-case "$MODEL_VARIANT" in
-  nvfp4)
-    NVFP4_RECIPE_COMMIT=354e904aefd3199fabe2256cf8b43ddded04148d
-    MODEL_ID="${MODEL_ID:-sojufx/$MODEL_BASE-NVFP4}"
-    MODEL_REVISION="${MODEL_REVISION:-5d2bd225d8166ca954b4a6f949d3394c51673505}"
-    MODEL_DIR="${MODEL_DIR:-$MODELS_DIR/$MODEL_BASE-NVFP4}"
-    IMAGE="${IMAGE:-nemochonk-nano-spark:nvfp4-${NVFP4_RECIPE_COMMIT:0:7}}"
-    MOE_BACKEND="${MOE_BACKEND:-flashinfer_cutlass}"
-    MTP_TOKENS="${MTP_TOKENS:-1}"
-    ;;
-  original)
-    MODEL_ID="${MODEL_ID:-mistralai/$MODEL_BASE}"
-    MODEL_REVISION="${MODEL_REVISION:-9cd610c3f4de49ebdaed5ca745acee74757713d6}"
-    MODEL_DIR="${MODEL_DIR:-$MODELS_DIR/$MODEL_BASE}"
-    IMAGE="${IMAGE:-nemochonk-nano-spark:preview}"
-    MOE_BACKEND="${MOE_BACKEND:-humming}"
-    MTP_TOKENS="${MTP_TOKENS:-3}"
-    ;;
-  *) echo "MODEL_VARIANT must be nvfp4 or original" >&2; exit 1 ;;
-esac
 
-# Pinned upstream Mistral vLLM fork commit + precompiled aarch64 wheel commit
-MISTRAL_VLLM_REPO="${MISTRAL_VLLM_REPO:-https://github.com/mistral/Mistral5-NemoChonk-Preview.git}"
-MISTRAL_VLLM_COMMIT="${MISTRAL_VLLM_COMMIT:-16916ca8d880553d3fa46e40715654c1b6d2f2c3}"
-VLLM_PRECOMPILED_COMMIT="${VLLM_PRECOMPILED_COMMIT:-5443de9e975463966b139b7d0432f074b3f0cfc2}"
+# Engine: spark.cu (bare-metal C++17 / CUDA 13, built from source)
+SPARKCU_REPO="${SPARKCU_REPO:-https://github.com/andginja/spark.cu.git}"
+SPARKCU_REF="${SPARKCU_REF:-v11.0.3}"
+SPARKCU_SRC_DIR="${SPARKCU_SRC_DIR:-$CACHE_DIR/spark.cu-src}"
+SPARKCU_BIN="${SPARKCU_SRC_DIR}/build/spark-cu"
+SPARKCU_PID_FILE="${SPARKCU_PID_FILE:-$STATE_DIR/spark-cu.pid}"
+SPARKCU_LOG_FILE="${SPARKCU_LOG_FILE:-$STATE_DIR/spark-cu.log}"
 
-# Network
+# Weights (stock checkpoint; both drafters are the v11-crown zero-extra-quant setup)
+MODEL_ID="${MODEL_ID:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
+MODEL_DIR="${MODEL_DIR:-$MODELS_DIR/NemoChonk-Nano-95B-A7B-Preview}"
+DFLASH_REPO="${DFLASH_REPO:-tlwu/NemoChonk-Nano-95B-A7B-DFlash2}"
+DFLASH_DIR="${DFLASH_DIR:-$MODELS_DIR/NemoChonk-Nano-95B-A7B-DFlash2}"
+EAGLE3_REPO="${EAGLE3_REPO:-andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap}"
+EAGLE3_FILE="${EAGLE3_FILE:-$MODELS_DIR/eagle3_v10_crown.safetensors}"
+
+# Serving defaults (DGX Spark GB10 sm_121a, 128 GB unified memory)
+SPARK_PROFILE="${SPARK_PROFILE:-v11-crown}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
-API_KEY="${API_KEY:-}"
-
-# Native TensorFold
-TENSORFOLD_REPO="${TENSORFOLD_REPO:-https://github.com/davidkinnes/TensorFold.git}"
-TENSORFOLD_REF="${TENSORFOLD_REF:-${TENSORFOLD_BRANCH:-152b6032a873569beff4ec23c98a9cece6e025c4}}"
-TENSORFOLD_BIN_DIR="${TENSORFOLD_BIN_DIR:-$CACHE_DIR/tensorfold-bin/$MODEL_VARIANT}"
-export TENSORFOLD_BUILD="$MODEL_VARIANT:${TENSORFOLD_GB10_PATCH:-1}:$TENSORFOLD_REF:dsa-tc:nvfp4-tc"
-TENSORFOLD_PID_FILE="${TENSORFOLD_PID_FILE:-$STATE_DIR/tensorfold-mistral5.pid}"
-TENSORFOLD_LOG_FILE="${TENSORFOLD_LOG_FILE:-$STATE_DIR/tensorfold-mistral5.log}"
-export TENSORFOLD_LEARNED_DSA="${TENSORFOLD_LEARNED_DSA:-1}"
-
-# Serving defaults (DGX Spark GB10 sm_121)
-CONTEXT="${CONTEXT:-1048576}"
-SLOTS="${SLOTS:-6}"
-GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.85}"
-LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-1}"
+SERVED_NAME="${SERVED_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
+SPARK_MAX_SEQ="${SPARK_MAX_SEQ:-1048576}"
+SPARK_KV_TOKENS="${SPARK_KV_TOKENS:-2097152}"
+SPARK_MAX_BATCH="${SPARK_MAX_BATCH:-8}"
+SPARK_BATCH_MTP="${SPARK_BATCH_MTP:-8}"
+SPARK_DFLASH_BLOCK="${SPARK_DFLASH_BLOCK:-16}"
+# 1 = keep the global suffix automaton (default serving); 0 = strict isolated benchmarking.
+SPARK_NO_GLOBAL_SAM="${SPARK_NO_GLOBAL_SAM:-0}"
+# 1 = drop page cache before launch for full KV headroom (UMA).
 DROP_CACHES="${DROP_CACHES:-1}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-900}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-30}"
+
+NVCC="${NVCC:-/usr/local/cuda/bin/nvcc}"
+# GB10 = sm_121a; RTX 50 / RTX PRO 6000 Blackwell = sm_120a.
+SPARKCU_ARCH="${SPARKCU_ARCH:-sm_121a}"
 
 _c() { [[ -t "$1" ]] && printf '\033[%sm' "$2" || true; }
 log()  { printf '%s[%s]%s %s\n' "$(_c 1 '1;36')" "$(basename "$0")" "$(_c 1 0)" "$*"; }

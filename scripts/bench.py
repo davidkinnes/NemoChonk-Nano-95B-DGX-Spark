@@ -59,7 +59,7 @@ def run_one(url: str, model: str, prompt: str, max_tokens: int, effort: str, api
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8888/v1")
-    ap.add_argument("--model", default="NemoChonk-Nano-95B-A7B-Preview")
+    ap.add_argument("--model", default="mistralai/NemoChonk-Nano-95B-A7B-Preview")
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--effort", default="low", choices=("low", "high", "max"))
     ap.add_argument("--streams", default="1,2,4")
