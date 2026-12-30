@@ -22,7 +22,7 @@ STATE_DIR="${STATE_DIR:-./.state}"
 
 # Engine: spark.cu (bare-metal C++17 / CUDA 13, built from source)
 SPARKCU_REPO="${SPARKCU_REPO:-https://github.com/andginja/spark.cu.git}"
-SPARKCU_REF="${SPARKCU_REF:-v11.0.3}"
+SPARKCU_REF="${SPARKCU_REF:-v12.0.1}"
 SPARKCU_SRC_DIR="${SPARKCU_SRC_DIR:-$CACHE_DIR/spark.cu-src}"
 SPARKCU_BIN="${SPARKCU_SRC_DIR}/build/spark-cu"
 SPARKCU_PID_FILE="${SPARKCU_PID_FILE:-$STATE_DIR/spark-cu.pid}"
@@ -31,8 +31,8 @@ SPARKCU_LOG_FILE="${SPARKCU_LOG_FILE:-$STATE_DIR/spark-cu.log}"
 # Weights (stock checkpoint; both drafters are the v11-crown zero-extra-quant setup)
 MODEL_ID="${MODEL_ID:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
 MODEL_DIR="${MODEL_DIR:-$MODELS_DIR/NemoChonk-Nano-95B-A7B-Preview}"
-DFLASH_REPO="${DFLASH_REPO:-tlwu/NemoChonk-Nano-95B-A7B-DFlash2}"
-DFLASH_DIR="${DFLASH_DIR:-$MODELS_DIR/NemoChonk-Nano-95B-A7B-DFlash2}"
+DFLASH_REPO="${DFLASH_REPO:-andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12}"
+DFLASH_DIR="${DFLASH_DIR:-$MODELS_DIR/NemoChonk-Nano-95B-A7B-DFlash2-v12}"
 EAGLE3_REPO="${EAGLE3_REPO:-andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap}"
 EAGLE3_FILE="${EAGLE3_FILE:-$MODELS_DIR/eagle3_v10_crown.safetensors}"
 

@@ -6,13 +6,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="Apache 2.0" /></a>
-  <img src="https://img.shields.io/badge/Engine-spark.cu_v11.0.3_(v11-crown)-76B900.svg" alt="spark.cu v11.0.3 v11-crown" />
+  <img src="https://img.shields.io/badge/Engine-spark.cu_v12.0.1_(v12-crown)-76B900.svg" alt="spark.cu v12.0.1 v12-crown" />
   <img src="https://img.shields.io/badge/CUDA-13.0_%7C_DGX_Spark_(sm__121a)-76B900.svg" alt="CUDA 13.0 DGX Spark sm_121a" />
 </p>
 
-Run [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark with **[spark.cu](https://github.com/andginja/spark.cu)** — a bare-metal C++17 / CUDA 13 inference engine (no Python, no PyTorch, no Docker, no vLLM) built for the GB10's unified LPDDR5X bus and Blackwell `sm_121a` Tensor Cores. The default is the **`v11-crown`** preset: native MXFP4 with zero extra quant files, hybrid **DFlash2 + 3-Tap EAGLE-3** speculative decoding, 1,048,576 tokens of context and a 2M-token FP8 KV pool. It serves the model ID `mistralai/NemoChonk-Nano-95B-A7B-Preview`.
+Run [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark with **[spark.cu](https://github.com/andginja/spark.cu)** — a bare-metal C++17 / CUDA 13 inference engine (no Python, no PyTorch, no Docker, no vLLM) built for the GB10's unified LPDDR5X bus and Blackwell `sm_121a` Tensor Cores. The default is the **`v12-crown`** preset: native MXFP4 with zero extra quant files, hybrid **DFlash2 + 3-Tap EAGLE-3** speculative decoding, 1,048,576 tokens of context and a 2M-token FP8 KV pool. It serves the model ID `mistralai/NemoChonk-Nano-95B-A7B-Preview`.
 
-This recipe pins **spark.cu v11.0.3**, the revision deployed on spark2.dns.business.
+This recipe pins **spark.cu v12.0.1**, the revision deployed on spark2.dns.business.
 
 [Quick start](#quick-start) · [Query the server](#3-query-the-server) · [Telemetry](#4-live-telemetry) · [Configuration](#configuration) · [Systemd service](#run-as-a-systemd-service)
 
@@ -92,9 +92,9 @@ Everything comes from `.env` (see `.env.sample`); exported shell variables take 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `SPARKCU_REF` | `v11.0.3` | Engine revision: git tag, branch or commit sha |
+| `SPARKCU_REF` | `v12.0.1` | Engine revision: git tag, branch or commit sha |
 | `SPARKCU_ARCH` | `sm_121a` | CUDA arch: `sm_121a` (GB10) or `sm_120a` (RTX 50 / RTX PRO 6000) |
-| `SPARK_PROFILE` | `v11-crown` | Preset: `v11-crown` \| `v11-lossless` \| `v11-turbo` (legacy `v10-*` also work) |
+| `SPARK_PROFILE` | `v12-crown` | Preset: `v12-crown` \| `v12-lossless` \| `v12-turbo` (legacy `v11-*`/`v10-*` also work) |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | Bind address |
 | `SERVED_NAME` | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Model ID reported by the API |
 | `SPARK_MAX_SEQ` / `SPARK_KV_TOKENS` | `1048576` / `2097152` | 1M max sequence length; 2M-token FP8 KV pool (~11.6 GiB). Runtime flags — no rebuild for longer contexts |
@@ -106,7 +106,7 @@ Everything comes from `.env` (see `.env.sample`); exported shell variables take 
 
 ### Drafters and fine-tunes
 
-`v11-crown` runs the stock checkpoint with two drafters the engine morphs between token-by-token (with exact target verification): the **DFlash2** block-diffusion drafter (1.1 GiB) and the **3-Tap EAGLE-3** drafter (209 MB). DFlash2 was distilled on the stock checkpoint's hidden states: when serving a fine-tune (e.g. a derisked/uncensored variant), clear `DFLASH_DIR` in `.env` so the engine falls back to EAGLE-3 + SAM. `v11-turbo` additionally needs `FITQ_EORA_FILE` (1.15 GiB patch).
+`v12-crown` runs the stock checkpoint with two drafters the engine morphs between token-by-token (with exact target verification): the **DFlash2** block-diffusion drafter (1.1 GiB) and the **3-Tap EAGLE-3** drafter (209 MB). DFlash2 was distilled on the stock checkpoint's hidden states: when serving a fine-tune (e.g. a derisked/uncensored variant), clear `DFLASH_DIR` in `.env` so the engine falls back to EAGLE-3 + SAM. `v12-turbo` additionally needs `FITQ_EORA_FILE` (1.15 GiB patch).
 
 ## Run as a systemd service
 
@@ -143,5 +143,5 @@ spark.cu benchmark numbers for this recipe will be added here once measured on t
 ## Credits
 
 - **Engine:** [spark.cu](https://github.com/andginja/spark.cu) by andginja and contributors — bare-metal C++17 / CUDA 13 inference for the DGX Spark GB10.
-- **Model:** [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) & NVIDIA Nemotron Coalition; drafters by [tlwu](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2) and [andginja](https://huggingface.co/andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap).
+- **Model:** [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) & NVIDIA Nemotron Coalition; v12 drafters by [andginja](https://huggingface.co/andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12) (DFlash2) and [andginja](https://huggingface.co/andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap) (3-Tap EAGLE-3).
 - **Recipe structure & DGX Spark inspiration:** [Mia's AI Lab](https://mia-ai.net/).
